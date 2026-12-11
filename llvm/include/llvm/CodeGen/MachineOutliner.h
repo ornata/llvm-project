@@ -33,6 +33,8 @@ namespace outliner {
 /// shouldn't actually impact the outlining result.
 enum InstrType { Legal, LegalTerminator, Illegal, Invisible };
 
+class BlockLivenessCache;
+
 /// An individual sequence of instructions to be replaced with a call to
 /// an outlined function.
 struct Candidate {
@@ -75,23 +77,11 @@ private:
   /// True if InSeq has been initialized.
   bool InSeqWasSet = false;
 
+  /// Shared liveness for this Candidate's block, if the outliner provides one.
+  BlockLivenessCache *LivenessCache = nullptr;
+
   /// Populate FromEndOfBlockToStartOfSeq with liveness information.
-  void initFromEndOfBlockToStartOfSeq(const TargetRegisterInfo &TRI) {
-    assert(MBB->getParent()->getRegInfo().tracksLiveness() &&
-           "Candidate's Machine Function must track liveness");
-    // Only initialize once.
-    if (FromEndOfBlockToStartOfSeqWasSet)
-      return;
-    FromEndOfBlockToStartOfSeqWasSet = true;
-    FromEndOfBlockToStartOfSeq.init(TRI);
-    FromEndOfBlockToStartOfSeq.addLiveOuts(*MBB);
-    // Compute liveness from the end of the block up to the beginning of the
-    // outlining candidate.
-    for (auto &MI : make_range(MBB->rbegin(),
-                               (MachineBasicBlock::reverse_iterator)begin()))
-      if (!MI.isDebugInstr())
-        FromEndOfBlockToStartOfSeq.stepBackward(MI);
-  }
+  LLVM_ABI void initFromEndOfBlockToStartOfSeq(const TargetRegisterInfo &TRI);
 
   /// Populate InSeq with liveness information.
   void initInSeq(const TargetRegisterInfo &TRI) {
@@ -133,6 +123,9 @@ public:
 
   /// Returns the call overhead of this candidate if it is in the list.
   unsigned getCallOverhead() const { return CallOverhead; }
+
+  /// Answer liveness queries from \p Cache while it is active.
+  void setLivenessCache(BlockLivenessCache *Cache) { LivenessCache = Cache; }
 
   MachineBasicBlock::iterator begin() { return FirstInst; }
   MachineBasicBlock::iterator end() { return std::next(LastInst); }

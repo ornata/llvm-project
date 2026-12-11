@@ -127,6 +127,139 @@ STATISTIC(NumPGOOptimisticOutlined,
           "Number of times outlining was allowed optimistically when profile "
           "counts were missing");
 
+namespace llvm::outliner {
+
+/// Liveness from the end of a block, saved at every Stride-th non-debug
+/// instruction on one backward walk, so that the candidates in a block share
+/// that walk instead of each walking from the end of the block.
+///
+/// The saved states are keyed by instruction, so the cache is only valid while
+/// no block changes.
+class BlockLivenessCache {
+  static constexpr unsigned Stride = 64;
+
+  /// For each block, the liveness after stepping back over every instruction
+  /// from the end of the block down to and including the key.
+  DenseMap<const MachineBasicBlock *,
+           DenseMap<const MachineInstr *, LiveRegUnits>>
+      Blocks;
+  bool Active = false;
+
+  DenseMap<const MachineInstr *, LiveRegUnits> &
+  getSavedStates(MachineBasicBlock &MBB, const TargetRegisterInfo &TRI);
+
+public:
+  bool isActive() const { return Active; }
+
+  /// Start answering queries. Every block must stay unchanged until stop().
+  void start() { Active = true; }
+
+  /// Stop answering queries and drop every saved state.
+  void stop() {
+    Active = false;
+    Blocks.clear();
+  }
+
+  /// Set \p LRU to the liveness from the end of the block containing \p First,
+  /// stepping back over every non-debug instruction down to and including
+  /// \p First.
+  void getLivenessFrom(MachineBasicBlock::iterator First,
+                       const TargetRegisterInfo &TRI, LiveRegUnits &LRU);
+};
+
+} // namespace llvm::outliner
+
+/// Step \p LRU back over every non-debug instruction before \p From, down to
+/// and including \p First.
+static void stepBackTo(LiveRegUnits &LRU, MachineBasicBlock::iterator First,
+                       MachineBasicBlock::iterator From) {
+  for (MachineInstr &MI : reverse(make_range(First, From))) {
+    if (!MI.isDebugInstr())
+      LRU.stepBackward(MI);
+  }
+}
+
+/// Set \p LRU to the liveness from the end of the block containing \p First,
+/// stepping back over every non-debug instruction down to and including
+/// \p First.
+static void walkFromEndOfBlock(MachineBasicBlock::iterator First,
+                               const TargetRegisterInfo &TRI,
+                               LiveRegUnits &LRU) {
+  MachineBasicBlock &MBB = *First->getParent();
+  LRU.init(TRI);
+  LRU.addLiveOuts(MBB);
+  stepBackTo(LRU, First, MBB.end());
+}
+
+DenseMap<const MachineInstr *, LiveRegUnits> &
+BlockLivenessCache::getSavedStates(MachineBasicBlock &MBB,
+                                   const TargetRegisterInfo &TRI) {
+  auto [It, Inserted] = Blocks.try_emplace(&MBB);
+  DenseMap<const MachineInstr *, LiveRegUnits> &Saved = It->second;
+  if (!Inserted)
+    return Saved;
+  LiveRegUnits Walk(TRI);
+  Walk.addLiveOuts(MBB);
+  unsigned Stepped = 0;
+  for (MachineInstr &MI : reverse(MBB)) {
+    if (MI.isDebugInstr())
+      continue;
+    Walk.stepBackward(MI);
+    if (++Stepped % Stride == 0)
+      Saved.try_emplace(&MI, Walk);
+  }
+  return Saved;
+}
+
+void BlockLivenessCache::getLivenessFrom(MachineBasicBlock::iterator First,
+                                         const TargetRegisterInfo &TRI,
+                                         LiveRegUnits &LRU) {
+  MachineBasicBlock &MBB = *First->getParent();
+  // A candidate within Stride instructions of the end of its block walks from
+  // the end.
+  MachineBasicBlock::iterator From = std::next(First);
+  for (unsigned I = 0; I < Stride && From != MBB.end(); ++I)
+    ++From;
+  if (From == MBB.end()) {
+    walkFromEndOfBlock(First, TRI, LRU);
+    return;
+  }
+  DenseMap<const MachineInstr *, LiveRegUnits> &Saved =
+      getSavedStates(MBB, TRI);
+  // Start from the closest saved state after First, or from the end of the
+  // block, and step back from there.
+  From = std::next(First);
+  while (From != MBB.end() && !Saved.contains(&*From))
+    ++From;
+  if (From == MBB.end()) {
+    LRU.init(TRI);
+    LRU.addLiveOuts(MBB);
+  } else {
+    LRU = Saved.at(&*From);
+  }
+  stepBackTo(LRU, First, From);
+}
+
+void Candidate::initFromEndOfBlockToStartOfSeq(const TargetRegisterInfo &TRI) {
+  assert(MBB->getParent()->getRegInfo().tracksLiveness() &&
+         "Candidate's Machine Function must track liveness");
+  // Only initialize once.
+  if (FromEndOfBlockToStartOfSeqWasSet)
+    return;
+  FromEndOfBlockToStartOfSeqWasSet = true;
+  if (!LivenessCache || !LivenessCache->isActive()) {
+    walkFromEndOfBlock(begin(), TRI, FromEndOfBlockToStartOfSeq);
+    return;
+  }
+  LivenessCache->getLivenessFrom(begin(), TRI, FromEndOfBlockToStartOfSeq);
+#ifdef EXPENSIVE_CHECKS
+  LiveRegUnits Walked;
+  walkFromEndOfBlock(begin(), TRI, Walked);
+  assert(Walked.getBitVector() == FromEndOfBlockToStartOfSeq.getBitVector() &&
+         "Shared liveness differs from walking the block");
+#endif
+}
+
 namespace {
 
 /// Maps \p MachineInstrs to unsigned integers and stores the mappings.
@@ -400,6 +533,9 @@ struct MachineOutliner : public ModulePass {
 
   /// The current repeat number of machine outlining.
   unsigned OutlineRepeatedNum = 0;
+
+  /// Liveness shared by the candidates found in one block.
+  BlockLivenessCache LivenessCache;
 
   /// The mode for whether to run the outliner
   /// Set to always-outline by default for compatibility with llc's -run-pass
@@ -863,6 +999,7 @@ void MachineOutliner::findCandidates(
       MachineBasicBlock *MBB = StartIt->getParent();
       CandidatesForRepeatedSeq.emplace_back(StartIdx, StringLen, StartIt, EndIt,
                                             MBB, Mapper.MBBFlagsMap[MBB]);
+      CandidatesForRepeatedSeq.back().setLivenessCache(&LivenessCache);
     }
 #ifndef NDEBUG
     LLVM_DEBUG(dbgs() << "    Candidates discarded: " << NumDiscarded
@@ -1787,8 +1924,11 @@ bool MachineOutliner::doOutline(Module &M,
   // Find all of the outlining candidates.
   if (OutlinerMode == CGDataMode::Read)
     findGlobalCandidates(M, *Mapper, FunctionList);
-  else
+  else {
+    LivenessCache.start();
     findCandidates(*Mapper, FunctionList);
+    LivenessCache.stop();
+  }
 
   // If we've requested size remarks, then collect the MI counts of every
   // function before outlining, and the MI counts after outlining.

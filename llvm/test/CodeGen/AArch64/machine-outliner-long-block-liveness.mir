@@ -1,0 +1,302 @@
+# RUN: llc -mtriple=aarch64-apple-darwin -run-pass=machine-outliner \
+# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
+
+# Each candidate starts more than 64 instructions above the end of its block,
+# so its liveness comes from a state saved partway up the block. LR is live
+# across the candidates, so each saves LR in the first free register:
+# - x0 to x7 are read at the bottom of the block.
+# - x8 is read just after the candidate.
+# - w9 is written inside the candidate.
+# So x10 is the first free register.
+--- |
+  define void @a() #0 {
+    ret void
+  }
+
+  define void @b() #0 {
+    ret void
+  }
+
+  define void @c() #0 {
+    ret void
+  }
+
+  attributes #0 = { minsize noinline noredzone }
+...
+---
+# CHECK-LABEL: name: a
+# CHECK:       $x10 = ORRXrs $xzr, $lr, 0
+# CHECK-NEXT:  BL @OUTLINED_FUNCTION_0
+# CHECK-NEXT:  $lr = ORRXrs $xzr, $x10, 0
+name: a
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $lr, $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 2
+    $x11 = ADDXri $x8, 1, 0
+    $w11 = MOVZWi 1000, 0
+    $w11 = MOVZWi 1001, 0
+    $w11 = MOVZWi 1002, 0
+    $w11 = MOVZWi 1003, 0
+    $w11 = MOVZWi 1004, 0
+    $w11 = MOVZWi 1005, 0
+    $w11 = MOVZWi 1006, 0
+    $w11 = MOVZWi 1007, 0
+    $w11 = MOVZWi 1008, 0
+    $w11 = MOVZWi 1009, 0
+    $w11 = MOVZWi 1010, 0
+    $w11 = MOVZWi 1011, 0
+    $w11 = MOVZWi 1012, 0
+    $w11 = MOVZWi 1013, 0
+    $w11 = MOVZWi 1014, 0
+    $w11 = MOVZWi 1015, 0
+    $w11 = MOVZWi 1016, 0
+    $w11 = MOVZWi 1017, 0
+    $w11 = MOVZWi 1018, 0
+    $w11 = MOVZWi 1019, 0
+    $w11 = MOVZWi 1020, 0
+    $w11 = MOVZWi 1021, 0
+    $w11 = MOVZWi 1022, 0
+    $w11 = MOVZWi 1023, 0
+    $w11 = MOVZWi 1024, 0
+    $w11 = MOVZWi 1025, 0
+    $w11 = MOVZWi 1026, 0
+    $w11 = MOVZWi 1027, 0
+    $w11 = MOVZWi 1028, 0
+    $w11 = MOVZWi 1029, 0
+    $w11 = MOVZWi 1030, 0
+    $w11 = MOVZWi 1031, 0
+    $w11 = MOVZWi 1032, 0
+    $w11 = MOVZWi 1033, 0
+    $w11 = MOVZWi 1034, 0
+    $w11 = MOVZWi 1035, 0
+    $w11 = MOVZWi 1036, 0
+    $w11 = MOVZWi 1037, 0
+    $w11 = MOVZWi 1038, 0
+    $w11 = MOVZWi 1039, 0
+    $w11 = MOVZWi 1040, 0
+    $w11 = MOVZWi 1041, 0
+    $w11 = MOVZWi 1042, 0
+    $w11 = MOVZWi 1043, 0
+    $w11 = MOVZWi 1044, 0
+    $w11 = MOVZWi 1045, 0
+    $w11 = MOVZWi 1046, 0
+    $w11 = MOVZWi 1047, 0
+    $w11 = MOVZWi 1048, 0
+    $w11 = MOVZWi 1049, 0
+    $w11 = MOVZWi 1050, 0
+    $w11 = MOVZWi 1051, 0
+    $w11 = MOVZWi 1052, 0
+    $w11 = MOVZWi 1053, 0
+    $w11 = MOVZWi 1054, 0
+    $w11 = MOVZWi 1055, 0
+    $w11 = MOVZWi 1056, 0
+    $w11 = MOVZWi 1057, 0
+    $w11 = MOVZWi 1058, 0
+    $w11 = MOVZWi 1059, 0
+    $w11 = MOVZWi 1060, 0
+    $w11 = MOVZWi 1061, 0
+    $w11 = MOVZWi 1062, 0
+    $w11 = MOVZWi 1063, 0
+    $w11 = MOVZWi 1064, 0
+    $w11 = MOVZWi 1065, 0
+    $w11 = MOVZWi 1066, 0
+    $w11 = MOVZWi 1067, 0
+    $w11 = MOVZWi 1068, 0
+    $w11 = MOVZWi 1069, 0
+    $x12 = ADDXrs $x0, $x1, 1
+    $x12 = ADDXrs $x2, $x3, 1
+    $x12 = ADDXrs $x4, $x5, 1
+    $x12 = ADDXrs $x6, $x7, 1
+    RET $lr
+---
+# CHECK-LABEL: name: b
+# CHECK:       $x10 = ORRXrs $xzr, $lr, 0
+# CHECK-NEXT:  BL @OUTLINED_FUNCTION_0
+# CHECK-NEXT:  $lr = ORRXrs $xzr, $x10, 0
+name: b
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $lr, $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 2
+    $x11 = ADDXri $x8, 2, 0
+    $w11 = MOVZWi 2000, 0
+    $w11 = MOVZWi 2001, 0
+    $w11 = MOVZWi 2002, 0
+    $w11 = MOVZWi 2003, 0
+    $w11 = MOVZWi 2004, 0
+    $w11 = MOVZWi 2005, 0
+    $w11 = MOVZWi 2006, 0
+    $w11 = MOVZWi 2007, 0
+    $w11 = MOVZWi 2008, 0
+    $w11 = MOVZWi 2009, 0
+    $w11 = MOVZWi 2010, 0
+    $w11 = MOVZWi 2011, 0
+    $w11 = MOVZWi 2012, 0
+    $w11 = MOVZWi 2013, 0
+    $w11 = MOVZWi 2014, 0
+    $w11 = MOVZWi 2015, 0
+    $w11 = MOVZWi 2016, 0
+    $w11 = MOVZWi 2017, 0
+    $w11 = MOVZWi 2018, 0
+    $w11 = MOVZWi 2019, 0
+    $w11 = MOVZWi 2020, 0
+    $w11 = MOVZWi 2021, 0
+    $w11 = MOVZWi 2022, 0
+    $w11 = MOVZWi 2023, 0
+    $w11 = MOVZWi 2024, 0
+    $w11 = MOVZWi 2025, 0
+    $w11 = MOVZWi 2026, 0
+    $w11 = MOVZWi 2027, 0
+    $w11 = MOVZWi 2028, 0
+    $w11 = MOVZWi 2029, 0
+    $w11 = MOVZWi 2030, 0
+    $w11 = MOVZWi 2031, 0
+    $w11 = MOVZWi 2032, 0
+    $w11 = MOVZWi 2033, 0
+    $w11 = MOVZWi 2034, 0
+    $w11 = MOVZWi 2035, 0
+    $w11 = MOVZWi 2036, 0
+    $w11 = MOVZWi 2037, 0
+    $w11 = MOVZWi 2038, 0
+    $w11 = MOVZWi 2039, 0
+    $w11 = MOVZWi 2040, 0
+    $w11 = MOVZWi 2041, 0
+    $w11 = MOVZWi 2042, 0
+    $w11 = MOVZWi 2043, 0
+    $w11 = MOVZWi 2044, 0
+    $w11 = MOVZWi 2045, 0
+    $w11 = MOVZWi 2046, 0
+    $w11 = MOVZWi 2047, 0
+    $w11 = MOVZWi 2048, 0
+    $w11 = MOVZWi 2049, 0
+    $w11 = MOVZWi 2050, 0
+    $w11 = MOVZWi 2051, 0
+    $w11 = MOVZWi 2052, 0
+    $w11 = MOVZWi 2053, 0
+    $w11 = MOVZWi 2054, 0
+    $w11 = MOVZWi 2055, 0
+    $w11 = MOVZWi 2056, 0
+    $w11 = MOVZWi 2057, 0
+    $w11 = MOVZWi 2058, 0
+    $w11 = MOVZWi 2059, 0
+    $w11 = MOVZWi 2060, 0
+    $w11 = MOVZWi 2061, 0
+    $w11 = MOVZWi 2062, 0
+    $w11 = MOVZWi 2063, 0
+    $w11 = MOVZWi 2064, 0
+    $w11 = MOVZWi 2065, 0
+    $w11 = MOVZWi 2066, 0
+    $w11 = MOVZWi 2067, 0
+    $w11 = MOVZWi 2068, 0
+    $w11 = MOVZWi 2069, 0
+    $x12 = ADDXrs $x0, $x1, 2
+    $x12 = ADDXrs $x2, $x3, 2
+    $x12 = ADDXrs $x4, $x5, 2
+    $x12 = ADDXrs $x6, $x7, 2
+    RET $lr
+---
+# CHECK-LABEL: name: c
+# CHECK:       $x10 = ORRXrs $xzr, $lr, 0
+# CHECK-NEXT:  BL @OUTLINED_FUNCTION_0
+# CHECK-NEXT:  $lr = ORRXrs $xzr, $x10, 0
+name: c
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $lr, $x0, $x1, $x2, $x3, $x4, $x5, $x6, $x7, $x8
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 1
+    $w9 = ORRWri $wzr, 2
+    $x11 = ADDXri $x8, 3, 0
+    $w11 = MOVZWi 3000, 0
+    $w11 = MOVZWi 3001, 0
+    $w11 = MOVZWi 3002, 0
+    $w11 = MOVZWi 3003, 0
+    $w11 = MOVZWi 3004, 0
+    $w11 = MOVZWi 3005, 0
+    $w11 = MOVZWi 3006, 0
+    $w11 = MOVZWi 3007, 0
+    $w11 = MOVZWi 3008, 0
+    $w11 = MOVZWi 3009, 0
+    $w11 = MOVZWi 3010, 0
+    $w11 = MOVZWi 3011, 0
+    $w11 = MOVZWi 3012, 0
+    $w11 = MOVZWi 3013, 0
+    $w11 = MOVZWi 3014, 0
+    $w11 = MOVZWi 3015, 0
+    $w11 = MOVZWi 3016, 0
+    $w11 = MOVZWi 3017, 0
+    $w11 = MOVZWi 3018, 0
+    $w11 = MOVZWi 3019, 0
+    $w11 = MOVZWi 3020, 0
+    $w11 = MOVZWi 3021, 0
+    $w11 = MOVZWi 3022, 0
+    $w11 = MOVZWi 3023, 0
+    $w11 = MOVZWi 3024, 0
+    $w11 = MOVZWi 3025, 0
+    $w11 = MOVZWi 3026, 0
+    $w11 = MOVZWi 3027, 0
+    $w11 = MOVZWi 3028, 0
+    $w11 = MOVZWi 3029, 0
+    $w11 = MOVZWi 3030, 0
+    $w11 = MOVZWi 3031, 0
+    $w11 = MOVZWi 3032, 0
+    $w11 = MOVZWi 3033, 0
+    $w11 = MOVZWi 3034, 0
+    $w11 = MOVZWi 3035, 0
+    $w11 = MOVZWi 3036, 0
+    $w11 = MOVZWi 3037, 0
+    $w11 = MOVZWi 3038, 0
+    $w11 = MOVZWi 3039, 0
+    $w11 = MOVZWi 3040, 0
+    $w11 = MOVZWi 3041, 0
+    $w11 = MOVZWi 3042, 0
+    $w11 = MOVZWi 3043, 0
+    $w11 = MOVZWi 3044, 0
+    $w11 = MOVZWi 3045, 0
+    $w11 = MOVZWi 3046, 0
+    $w11 = MOVZWi 3047, 0
+    $w11 = MOVZWi 3048, 0
+    $w11 = MOVZWi 3049, 0
+    $w11 = MOVZWi 3050, 0
+    $w11 = MOVZWi 3051, 0
+    $w11 = MOVZWi 3052, 0
+    $w11 = MOVZWi 3053, 0
+    $w11 = MOVZWi 3054, 0
+    $w11 = MOVZWi 3055, 0
+    $w11 = MOVZWi 3056, 0
+    $w11 = MOVZWi 3057, 0
+    $w11 = MOVZWi 3058, 0
+    $w11 = MOVZWi 3059, 0
+    $w11 = MOVZWi 3060, 0
+    $w11 = MOVZWi 3061, 0
+    $w11 = MOVZWi 3062, 0
+    $w11 = MOVZWi 3063, 0
+    $w11 = MOVZWi 3064, 0
+    $w11 = MOVZWi 3065, 0
+    $w11 = MOVZWi 3066, 0
+    $w11 = MOVZWi 3067, 0
+    $w11 = MOVZWi 3068, 0
+    $w11 = MOVZWi 3069, 0
+    $x12 = ADDXrs $x0, $x1, 3
+    $x12 = ADDXrs $x2, $x3, 3
+    $x12 = ADDXrs $x4, $x5, 3
+    $x12 = ADDXrs $x6, $x7, 3
+    RET $lr
+...
