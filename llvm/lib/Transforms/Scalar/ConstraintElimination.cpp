@@ -2217,68 +2217,80 @@ static std::optional<bool> checkCondition(CmpInst::Predicate Pred, Value *A,
   return std::nullopt;
 }
 
+/// \returns true if a use of \p CheckInst in the scope of \p ContextInst was
+/// replaced with \p IsTrue.
+static bool
+replaceCmpWithConstant(Instruction *CheckInst, bool IsTrue, CmpPredicate Pred,
+                       ConstraintInfo &Info, unsigned NumIn, unsigned NumOut,
+                       Instruction *ContextInst, Module *ReproducerModule,
+                       ArrayRef<ReproducerEntry> ReproducerCondStack,
+                       DominatorTree &DT,
+                       SmallVectorImpl<Instruction *> &ToRemove) {
+  generateReproducer(CheckInst, ICmpInst::isSigned(Pred), ReproducerModule,
+                     ReproducerCondStack, Info, DT);
+  Constant *ConstantC = ConstantInt::getBool(
+      CmpInst::makeCmpResultType(CheckInst->getType()), IsTrue);
+  bool Changed = CheckInst->replaceUsesWithIf(ConstantC, [&](Use &U) {
+    auto *UserI = getContextInstForUse(U);
+    auto *DTN = DT.getNode(UserI->getParent());
+    if (!DTN || DTN->getDFSNumIn() < NumIn || DTN->getDFSNumOut() > NumOut)
+      return false;
+    if (UserI->getParent() == ContextInst->getParent() &&
+        UserI->comesBefore(ContextInst))
+      return false;
+
+    // Conditions in an assume trivially simplify to true. Skip uses
+    // in assume calls to not destroy the available information.
+    auto *II = dyn_cast<IntrinsicInst>(U.getUser());
+    return !II || II->getIntrinsicID() != Intrinsic::assume;
+  });
+  NumCondsRemoved++;
+
+  // Update the debug value records that satisfy the same condition used
+  // in replaceUsesWithIf.
+  SmallVector<DbgVariableRecord *> DVRUsers;
+  findDbgUsers(CheckInst, DVRUsers);
+
+  for (auto *DVR : DVRUsers) {
+    auto *DTN = DT.getNode(DVR->getParent());
+    if (!DTN || DTN->getDFSNumIn() < NumIn || DTN->getDFSNumOut() > NumOut)
+      continue;
+
+    auto *MarkedI = DVR->getInstruction();
+    if (MarkedI->getParent() == ContextInst->getParent() &&
+        MarkedI->comesBefore(ContextInst))
+      continue;
+
+    DVR->replaceVariableLocationOp(CheckInst, ConstantC);
+  }
+
+  if (CheckInst->use_empty())
+    ToRemove.push_back(CheckInst);
+
+  return Changed;
+}
+
 static bool checkAndReplaceCondition(
     CmpPredicate Pred, Value *A, Value *B, Instruction *CheckInst,
     ConstraintInfo &Info, unsigned NumIn, unsigned NumOut,
     Instruction *ContextInst, Module *ReproducerModule,
     ArrayRef<ReproducerEntry> ReproducerCondStack, DominatorTree &DT,
     SmallVectorImpl<Instruction *> &ToRemove) {
-  auto ReplaceCmpWithConstant = [&](Instruction *CheckInst, bool IsTrue) {
-    generateReproducer(CheckInst, ICmpInst::isSigned(Pred), ReproducerModule,
-                       ReproducerCondStack, Info, DT);
-    Constant *ConstantC = ConstantInt::getBool(
-        CmpInst::makeCmpResultType(CheckInst->getType()), IsTrue);
-    bool Changed = CheckInst->replaceUsesWithIf(ConstantC, [&](Use &U) {
-      auto *UserI = getContextInstForUse(U);
-      auto *DTN = DT.getNode(UserI->getParent());
-      if (!DTN || DTN->getDFSNumIn() < NumIn || DTN->getDFSNumOut() > NumOut)
-        return false;
-      if (UserI->getParent() == ContextInst->getParent() &&
-          UserI->comesBefore(ContextInst))
-        return false;
-
-      // Conditions in an assume trivially simplify to true. Skip uses
-      // in assume calls to not destroy the available information.
-      auto *II = dyn_cast<IntrinsicInst>(U.getUser());
-      return !II || II->getIntrinsicID() != Intrinsic::assume;
-    });
-    NumCondsRemoved++;
-
-    // Update the debug value records that satisfy the same condition used
-    // in replaceUsesWithIf.
-    SmallVector<DbgVariableRecord *> DVRUsers;
-    findDbgUsers(CheckInst, DVRUsers);
-
-    for (auto *DVR : DVRUsers) {
-      auto *DTN = DT.getNode(DVR->getParent());
-      if (!DTN || DTN->getDFSNumIn() < NumIn || DTN->getDFSNumOut() > NumOut)
-        continue;
-
-      auto *MarkedI = DVR->getInstruction();
-      if (MarkedI->getParent() == ContextInst->getParent() &&
-          MarkedI->comesBefore(ContextInst))
-        continue;
-
-      DVR->replaceVariableLocationOp(CheckInst, ConstantC);
-    }
-
-    if (CheckInst->use_empty())
-      ToRemove.push_back(CheckInst);
-
-    return Changed;
-  };
-
-  if (auto ImpliedCondition = checkCondition(Pred, A, B, CheckInst, Info))
-    return ReplaceCmpWithConstant(CheckInst, *ImpliedCondition);
+  std::optional<bool> ImpliedCondition =
+      checkCondition(Pred, A, B, CheckInst, Info);
 
   // When the predicate is samesign and unsigned, we can also make use of the
   // signed predicate information.
-  if (Pred.hasSameSign() && ICmpInst::isUnsigned(Pred))
-    if (auto ImpliedCondition = checkCondition(
-            ICmpInst::getSignedPredicate(Pred), A, B, CheckInst, Info))
-      return ReplaceCmpWithConstant(CheckInst, *ImpliedCondition);
+  if (!ImpliedCondition && Pred.hasSameSign() && ICmpInst::isUnsigned(Pred)) {
+    ImpliedCondition = checkCondition(ICmpInst::getSignedPredicate(Pred), A, B,
+                                      CheckInst, Info);
+  }
 
-  return false;
+  if (!ImpliedCondition)
+    return false;
+  return replaceCmpWithConstant(CheckInst, *ImpliedCondition, Pred, Info, NumIn,
+                                NumOut, ContextInst, ReproducerModule,
+                                ReproducerCondStack, DT, ToRemove);
 }
 
 static bool checkAndReplaceMinMax(MinMaxIntrinsic *MinMax, ConstraintInfo &Info,
