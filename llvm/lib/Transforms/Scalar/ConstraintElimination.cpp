@@ -3015,14 +3015,14 @@ static bool replaceOverflowUses(WithOverflowInst *II,
   return Changed;
 }
 
-static void remarkOverflowCheckRemoved(OptimizationRemarkEmitter &ORE,
-                                       WithOverflowInst *II, Value *LHS,
-                                       Value *RHS, ConstraintInfo &Info,
-                                       const DominatorTree &DT) {
-  if (!ORE.allowExtraAnalysis(DEBUG_TYPE))
-    return;
-  RemarkPlace Place = getRemarkPlace(II);
-  Instruction::BinaryOps Opcode = II->getBinaryOp();
+/// \returns the operation of \p II on \p LHS and \p RHS in source terms, such
+/// as `x - 20`, or an empty string. Sets \p Opcode to the operation the source
+/// writes.
+static std::string getOverflowExpression(WithOverflowInst *II, Value *LHS,
+                                         Value *RHS, const DILocation *At,
+                                         const DominatorTree &DT,
+                                         Instruction::BinaryOps &Opcode) {
+  Opcode = II->getBinaryOp();
   // Source code writes x - 20, which the IR holds as an add of -20.
   const auto *C = dyn_cast<ConstantInt>(RHS);
   bool FlipSign = II->isSigned() && C && C->isNegative() &&
@@ -3030,20 +3030,32 @@ static void remarkOverflowCheckRemoved(OptimizationRemarkEmitter &ORE,
                   Opcode != Instruction::Mul;
   if (FlipSign)
     Opcode = Opcode == Instruction::Add ? Instruction::Sub : Instruction::Add;
-  std::string LHSName = getSourceName(LHS, II->isSigned(), Place.Loc, II, DT);
+  std::string LHSName = getSourceName(LHS, II->isSigned(), At, II, DT);
   std::string RHSName =
       FlipSign ? toString(-C->getValue(), /*Radix=*/10, /*Signed=*/true)
-               : getSourceName(RHS, II->isSigned(), Place.Loc, II, DT);
-  bool Named = !LHSName.empty() && !RHSName.empty();
+               : getSourceName(RHS, II->isSigned(), At, II, DT);
+  if (LHSName.empty() || RHSName.empty())
+    return "";
+  return LHSName + " " + getOperatorSymbol(Opcode).str() + " " + RHSName;
+}
+
+static void remarkOverflowCheckRemoved(OptimizationRemarkEmitter &ORE,
+                                       WithOverflowInst *II, Value *LHS,
+                                       Value *RHS, ConstraintInfo &Info,
+                                       const DominatorTree &DT) {
+  if (!ORE.allowExtraAnalysis(DEBUG_TYPE))
+    return;
+  RemarkPlace Place = getRemarkPlace(II);
+  Instruction::BinaryOps Opcode;
+  std::string Expression =
+      getOverflowExpression(II, LHS, RHS, Place.Loc, DT, Opcode);
+  bool Named = !Expression.empty();
   auto Describe = [&](DiagnosticInfoOptimizationBase &R) {
     R << "overflow check removed: ";
-    if (Named) {
-      R << ore::NV("Expression", LHSName + " " +
-                                     getOperatorSymbol(Opcode).str() + " " +
-                                     RHSName);
-    } else {
+    if (Named)
+      R << ore::NV("Expression", Expression);
+    else
       R << "this " << getOperationNoun(Opcode);
-    }
     R << " cannot overflow on this path";
     appendPlace(R, Place);
     R << ore::setExtraArgs() << ore::NV("Intrinsic", II->getCalledFunction())
