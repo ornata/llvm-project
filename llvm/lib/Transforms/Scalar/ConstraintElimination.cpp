@@ -18,6 +18,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/ConstraintSystem.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -28,6 +29,7 @@
 #include "llvm/Analysis/ScalarEvolutionPatternMatch.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/Dominators.h"
@@ -42,6 +44,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/DebugCounter.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
@@ -378,7 +381,16 @@ private:
   /// Current nesting depth of doesHold.
   unsigned DoesHoldDepth = 0;
 
+  /// Locations and texts of the remarks emitted for this function.
+  StringSet<> ReportedRemarks;
+
 public:
+  /// \returns true if no remark with \p Key was reported for this function
+  /// yet, and records it.
+  bool markRemarkReported(StringRef Key) {
+    return ReportedRemarks.insert(Key).second;
+  }
+
   DenseMap<DecomposeKey, Decomposition> &getDecomposeCache() {
     return DecomposeCache;
   }
@@ -2270,12 +2282,382 @@ replaceCmpWithConstant(Instruction *CheckInst, bool IsTrue, CmpPredicate Pred,
   return Changed;
 }
 
+/// \returns the member of \p Var's struct type that the fragment in \p Expr
+/// covers, or null.
+static const DIDerivedType *getMember(const DILocalVariable *Var,
+                                      const DIExpression *Expr) {
+  std::optional<DIExpression::FragmentInfo> Fragment = Expr->getFragmentInfo();
+  const auto *Struct = dyn_cast_or_null<DICompositeType>(Var->getType());
+  // A plain fragment is three elements: the opcode, its offset and its size.
+  if (!Fragment || Expr->getNumElements() != 3 || !Struct)
+    return nullptr;
+  for (const DINode *Element : Struct->getElements()) {
+    const auto *Member = dyn_cast<DIDerivedType>(Element);
+    if (Member && Member->getTag() == dwarf::DW_TAG_member &&
+        Member->getOffsetInBits() == Fragment->OffsetInBits &&
+        Member->getSizeInBits() == Fragment->SizeInBits)
+      return Member;
+  }
+  return nullptr;
+}
+
+/// \returns true if \p Outer is \p Inner or one of the scopes containing it.
+static bool enclosesScope(const DILocalScope *Outer,
+                          const DILocalScope *Inner) {
+  for (const DILocalScope *S = Inner; S;
+       S = dyn_cast_or_null<DILocalScope>(S->getScope())) {
+    if (S == Outer)
+      return true;
+  }
+  return false;
+}
+
+/// \returns true if \p Record describes its variable in the inlined copy of
+/// the variable's function that \p At is in.
+static bool isInInlinedCopyAt(const DbgVariableRecord &Record,
+                              const DILocation *At) {
+  const DISubprogram *SP = Record.getVariable()->getScope()->getSubprogram();
+  for (const DILocation *L = At; L; L = L->getInlinedAt()) {
+    if (L->getScope()->getSubprogram() == SP)
+      return Record.getDebugLoc()->getInlinedAt() == L->getInlinedAt();
+  }
+  return false;
+}
+
+namespace {
+/// The source variable, or the member of one, that holds a value.
+struct SourceVariable {
+  std::string Name;
+};
+} // namespace
+
+/// \returns whether \p Record still holds at the last record of its variable
+/// in \p BB up to \p Last, scanning backwards: true at \p Record itself or at
+/// a record giving the variable the same value, false at one giving it
+/// another, std::nullopt if \p BB has none up to \p Last.
+static std::optional<bool> isLatestInBlock(const DbgVariableRecord &Record,
+                                           const BasicBlock &BB,
+                                           const Instruction &Last) {
+  DebugVariable Var(&Record);
+  for (const Instruction &I :
+       reverse(make_range(BB.begin(), std::next(Last.getIterator())))) {
+    // A record attached to I comes before it; scan the last one first.
+    for (const DbgVariableRecord &Other :
+         reverse(filterDbgVars(I.getDbgRecordRange()))) {
+      if (&Other == &Record)
+        return true;
+      if (DebugVariable(&Other) == Var)
+        return Other.getNumVariableLocationOps() == 1 &&
+               Other.getVariableLocationOp(0) ==
+                   Record.getVariableLocationOp(0);
+    }
+  }
+  return std::nullopt;
+}
+
+/// \returns true if \p Record still describes its variable at \p CheckInst: no
+/// later record of the same variable, in the same inlined copy, gives it
+/// another value on the way from \p Record to \p CheckInst. \p Record must
+/// dominate \p CheckInst.
+///
+/// Only the blocks that dominate \p CheckInst are searched; an assignment on
+/// another path reaches \p CheckInst through a phi, whose record is on it.
+static bool isLatestRecord(const DbgVariableRecord &Record,
+                           const Instruction *CheckInst,
+                           const DominatorTree &DT) {
+  const Instruction *Last = CheckInst;
+  for (const DomTreeNode *N = DT.getNode(CheckInst->getParent()); N;
+       N = N->getIDom()) {
+    const BasicBlock *BB = N->getBlock();
+    if (Last->getParent() != BB)
+      Last = BB->getTerminator();
+    if (std::optional<bool> Latest = isLatestInBlock(Record, *BB, *Last))
+      return *Latest;
+  }
+  return true;
+}
+
+/// \returns true if \p Name is one the compiler made up rather than one in the
+/// source, such as Swift's $element; $0 and $1 are written by the user.
+static bool isCompilerMadeName(StringRef Name) {
+  return Name.size() > 1 && Name[0] == '$' && !isDigit(Name[1]);
+}
+
+/// \returns true if \p V may no longer be the value of the variable \p Record
+/// gives it at \p CheckInst: a phi between them merges \p V with other values,
+/// as `var hi = n` does in a loop that updates hi. The phi may have no record
+/// of its own, so isLatestRecord cannot see the update. A parameter keeps its
+/// value, so its name stays.
+static bool mayBeReassigned(const DbgVariableRecord &Record, const Value *V,
+                            const Instruction *CheckInst,
+                            const DominatorTree &DT) {
+  if (Record.getVariable()->isParameter())
+    return false;
+  return any_of(V->users(), [&](const User *Usr) {
+    const auto *Phi = dyn_cast<PHINode>(Usr);
+    return Phi && DT.dominates(Phi->getParent(), CheckInst->getParent()) &&
+           DT.dominates(Record.getInstruction(), Phi);
+  });
+}
+
+/// \returns the source variable that holds \p V at \p CheckInst according to
+/// its debug records, or std::nullopt.
+///
+/// If \p At is not null, only variables whose scope encloses \p At, in the
+/// inlined copy of their function that \p At is in, name \p V. Only records
+/// that dominate \p CheckInst, and that the variable is not reassigned after,
+/// name \p V. Variables the compiler made up, which are not in the source,
+/// name nothing.
+static std::optional<SourceVariable>
+getSourceVariable(Value *V, const DILocation *At, const Instruction *CheckInst,
+                  const DominatorTree &DT) {
+  if (!isa<Instruction, Argument>(V))
+    return std::nullopt;
+  SmallVector<DbgVariableRecord *> Records;
+  findDbgValues(V, Records);
+  std::optional<SourceVariable> Member;
+  for (const DbgVariableRecord *Record : Records) {
+    const DILocalVariable *Var = Record->getVariable();
+    const Instruction *Marked = Record->getInstruction();
+    if (Record->getNumVariableLocationOps() != 1 || Var->isArtificial() ||
+        isCompilerMadeName(Var->getName()) ||
+        (At && (!enclosesScope(Var->getScope(), At->getScope()) ||
+                !isInInlinedCopyAt(*Record, At))) ||
+        !Marked || (Marked != CheckInst && !DT.dominates(Marked, CheckInst)) ||
+        !isLatestRecord(*Record, CheckInst, DT) ||
+        mayBeReassigned(*Record, V, CheckInst, DT))
+      continue;
+    const DIExpression *Expr = Record->getExpression();
+    if (Expr->getNumElements() == 0)
+      return SourceVariable{Var->getName().str()};
+    if (Member)
+      continue;
+    if (const DIDerivedType *M = getMember(Var, Expr))
+      Member = SourceVariable{(Var->getName() + "." + M->getName()).str()};
+  }
+  return Member;
+}
+
+/// \returns the source-level name of \p V at \p CheckInst, such as `n` or
+/// `a.length`, its value if it is a constant, or an empty string. See
+/// getSourceVariable for which variables name \p V.
+static std::string getSourceName(Value *V, bool IsSigned, const DILocation *At,
+                                 const Instruction *CheckInst,
+                                 const DominatorTree &DT) {
+  if (auto *C = dyn_cast<ConstantInt>(V))
+    return toString(C->getValue(), /*Radix=*/10, IsSigned);
+  if (std::optional<SourceVariable> Var =
+          getSourceVariable(V, At, CheckInst, DT))
+    return Var->Name;
+  return "";
+}
+
+static StringRef getPredicateSymbol(CmpInst::Predicate Pred) {
+  switch (Pred) {
+  case CmpInst::ICMP_EQ:
+    return "==";
+  case CmpInst::ICMP_NE:
+    return "!=";
+  case CmpInst::ICMP_UGT:
+  case CmpInst::ICMP_SGT:
+    return ">";
+  case CmpInst::ICMP_UGE:
+  case CmpInst::ICMP_SGE:
+    return ">=";
+  case CmpInst::ICMP_ULT:
+  case CmpInst::ICMP_SLT:
+    return "<";
+  case CmpInst::ICMP_ULE:
+  case CmpInst::ICMP_SLE:
+    return "<=";
+  default:
+    llvm_unreachable("not an integer predicate");
+  }
+}
+
+namespace {
+/// Where a remark about an instruction is reported, and the inlined functions
+/// around that place.
+struct RemarkPlace {
+  /// The first location with a source line, from the instruction outwards
+  /// through the call sites it was inlined through.
+  const DILocation *Loc = nullptr;
+  /// The innermost inlined function skipped to reach Loc, if it has a name,
+  /// qualified by its type, such as `Array.index`.
+  std::string SkippedFunction;
+  /// The first location with a source line beyond Loc, when it is not
+  /// CallSite: the call to Loc's function.
+  const DILocation *FirstCallSite = nullptr;
+  /// The outermost location with a source line beyond Loc, when Loc is itself
+  /// inlined; it is in the function being optimized.
+  const DILocation *CallSite = nullptr;
+};
+} // namespace
+
+/// \returns true if \p L is a line of source: a function the compiler made up
+/// has no source to point at, even where its locations have lines, and
+/// neither has a pseudo-file such as <built-in> or <compiler-generated>.
+static bool hasSourceLine(const DILocation *L) {
+  StringRef File = L->getFilename();
+  return L->getLine() != 0 && !L->getScope()->getSubprogram()->isArtificial() &&
+         !(File.starts_with("<") && File.ends_with(">"));
+}
+
+/// \returns the name of \p SP qualified by the type it is a member of.
+static std::string getQualifiedName(const DISubprogram *SP) {
+  const auto *Type = dyn_cast_or_null<DICompositeType>(SP->getScope());
+  if (!Type || Type->getName().empty())
+    return SP->getName().str();
+  const DICompileUnit *CU = SP->getUnit();
+  bool IsCXX =
+      CU &&
+      (CU->getSourceLanguage().getName() == dwarf::DW_LANG_C_plus_plus ||
+       CU->getSourceLanguage().getName() == dwarf::DW_LANG_C_plus_plus_11 ||
+       CU->getSourceLanguage().getName() == dwarf::DW_LANG_C_plus_plus_14);
+  return (Type->getName() + (IsCXX ? "::" : ".") + SP->getName()).str();
+}
+
+static RemarkPlace getRemarkPlace(const Instruction *I) {
+  RemarkPlace Place;
+  const DILocation *Inner = I->getDebugLoc();
+  Place.Loc = Inner;
+  for (const DILocation *L = Inner; L; L = L->getInlinedAt()) {
+    if (hasSourceLine(L)) {
+      Place.Loc = L;
+      break;
+    }
+  }
+  if (!Place.Loc)
+    return Place;
+  if (Inner != Place.Loc &&
+      !Inner->getScope()->getSubprogram()->getName().empty())
+    Place.SkippedFunction =
+        getQualifiedName(Inner->getScope()->getSubprogram());
+  for (const DILocation *L = Place.Loc->getInlinedAt(); L;
+       L = L->getInlinedAt()) {
+    if (!hasSourceLine(L))
+      continue;
+    if (!Place.FirstCallSite)
+      Place.FirstCallSite = L;
+    Place.CallSite = L;
+  }
+  if (Place.FirstCallSite == Place.CallSite)
+    Place.FirstCallSite = nullptr;
+  return Place;
+}
+
+/// Emit \p R unless a remark with the same text on the same line was emitted
+/// for this function.
+static void emitOnce(OptimizationRemarkEmitter &ORE,
+                     DiagnosticInfoOptimizationBase &R,
+                     const RemarkPlace &Place, ConstraintInfo &Info) {
+  std::string Key = R.getMsg();
+  // One file can be spelled with different paths, and one line can hold the
+  // same check at several columns.
+  if (Place.Loc) {
+    Key += (" @" + sys::path::filename(Place.Loc->getFilename()) + ":" +
+            Twine(Place.Loc->getLine()))
+               .str();
+  }
+  if (Info.markRemarkReported(Key))
+    ORE.emit(R);
+}
+
+static void appendPlace(DiagnosticInfoOptimizationBase &R,
+                        const RemarkPlace &Place) {
+  // Names starting with two underscores are reserved for the implementation.
+  if (StringRef(Place.SkippedFunction).starts_with("__"))
+    R << " (check inside a compiler-generated function)";
+  else if (!Place.SkippedFunction.empty())
+    R << " (check inside '" << ore::NV("Inside", Place.SkippedFunction) << "')";
+  if (!Place.CallSite)
+    return;
+  // A call site is a line of the function it is in.
+  auto AppendCaller = [&](StringRef Key, const DILocation *CallSite) {
+    StringRef Name = CallSite->getScope()->getSubprogram()->getName();
+    if (Name.empty())
+      R << "an unnamed function";
+    else
+      R << "'" << ore::NV(Key, Name) << "'";
+  };
+  R << " (inlined";
+  if (Place.FirstCallSite) {
+    R << " via ";
+    AppendCaller("Via", Place.FirstCallSite);
+    R << " at " << ore::NV("ViaAt", DebugLoc(Place.FirstCallSite));
+  }
+  R << " into ";
+  AppendCaller("Caller", Place.CallSite);
+  R << " at " << ore::NV("InlinedAt", DebugLoc(Place.CallSite)) << ")";
+}
+
+/// \returns true if the facts about \p A and \p B under \p Pred have no
+/// solution, so no execution reaches the point where they hold.
+static bool factsContradict(ConstraintInfo &Info, CmpPredicate Pred, Value *A,
+                            Value *B) {
+  ConstraintTy R = Info.getConstraintForSolving(Pred, A, B);
+  if (R.empty())
+    return false;
+  ConstraintSystem SubCS =
+      Info.getCS(R.IsSigned).getSubSystem(R.Coefficients).first;
+  return !SubCS.mayHaveSolution();
+}
+
+static void remarkConditionReplaced(OptimizationRemarkEmitter &ORE,
+                                    Instruction *CheckInst, CmpPredicate Pred,
+                                    Value *A, Value *B, bool IsTrue,
+                                    ConstraintInfo &Info,
+                                    const DominatorTree &DT) {
+  if (!ORE.allowExtraAnalysis(DEBUG_TYPE))
+    return;
+  RemarkPlace Place = getRemarkPlace(CheckInst);
+  bool IsSigned = !ICmpInst::isUnsigned(Pred);
+  std::string LHS = getSourceName(A, IsSigned, Place.Loc, CheckInst, DT);
+  std::string RHS = getSourceName(B, IsSigned, Place.Loc, CheckInst, DT);
+  // Two values of one variable, such as before and after an update, would read
+  // as a comparison of the variable with itself.
+  bool Named = !LHS.empty() && !RHS.empty() && (LHS != RHS || A == B);
+  bool Unreachable = factsContradict(Info, Pred, A, B);
+  auto Describe = [&](DiagnosticInfoOptimizationBase &R) {
+    R << "comparison removed: ";
+    if (Unreachable) {
+      R << "this code cannot be reached";
+    } else {
+      if (Named) {
+        R << ore::NV("Condition",
+                     LHS + " " + getPredicateSymbol(Pred).str() + " " + RHS);
+      } else {
+        R << "its result";
+      }
+      R << " is known " << ore::NV("Result", IsTrue) << " on this path";
+    }
+    appendPlace(R, Place);
+    R << ore::setExtraArgs()
+      << ore::NV("Predicate", CmpInst::getPredicateName(Pred))
+      << ore::NV("LHS", A) << ore::NV("RHS", B);
+  };
+  DiagnosticLocation Loc(Place.Loc);
+  // A remark that cannot say which comparison it means in source terms is an
+  // analysis remark, so -pass-remarks shows only the ones a reader can check.
+  if (Named || Unreachable) {
+    OptimizationRemark R(DEBUG_TYPE, "ConditionReplaced", Loc,
+                         CheckInst->getParent());
+    Describe(R);
+    emitOnce(ORE, R, Place, Info);
+  } else {
+    OptimizationRemarkAnalysis R(DEBUG_TYPE, "ConditionReplaced", Loc,
+                                 CheckInst->getParent());
+    Describe(R);
+    emitOnce(ORE, R, Place, Info);
+  }
+}
+
 static bool checkAndReplaceCondition(
     CmpPredicate Pred, Value *A, Value *B, Instruction *CheckInst,
     ConstraintInfo &Info, unsigned NumIn, unsigned NumOut,
     Instruction *ContextInst, Module *ReproducerModule,
     ArrayRef<ReproducerEntry> ReproducerCondStack, DominatorTree &DT,
-    SmallVectorImpl<Instruction *> &ToRemove) {
+    SmallVectorImpl<Instruction *> &ToRemove, OptimizationRemarkEmitter &ORE) {
   std::optional<bool> ImpliedCondition =
       checkCondition(Pred, A, B, CheckInst, Info);
 
@@ -2288,9 +2670,14 @@ static bool checkAndReplaceCondition(
 
   if (!ImpliedCondition)
     return false;
-  return replaceCmpWithConstant(CheckInst, *ImpliedCondition, Pred, Info, NumIn,
-                                NumOut, ContextInst, ReproducerModule,
-                                ReproducerCondStack, DT, ToRemove);
+  bool Replaced = replaceCmpWithConstant(
+      CheckInst, *ImpliedCondition, Pred, Info, NumIn, NumOut, ContextInst,
+      ReproducerModule, ReproducerCondStack, DT, ToRemove);
+  if (Replaced) {
+    remarkConditionReplaced(ORE, CheckInst, Pred, A, B, *ImpliedCondition, Info,
+                            DT);
+  }
+  return Replaced;
 }
 
 static bool checkAndReplaceMinMax(MinMaxIntrinsic *MinMax, ConstraintInfo &Info,
@@ -2711,7 +3098,7 @@ static bool eliminateConstraints(Function &F, DominatorTree &DT, LoopInfo &LI,
       } else if (match(Inst, m_ICmpLike(Pred, m_Value(A), m_Value(B)))) {
         bool Simplified = checkAndReplaceCondition(
             Pred, A, B, Inst, Info, CB.NumIn, CB.NumOut, CB.getContextInst(),
-            ReproducerModule.get(), ReproducerCondStack, S.DT, ToRemove);
+            ReproducerModule.get(), ReproducerCondStack, S.DT, ToRemove, ORE);
         if (!Simplified &&
             match(CB.getContextInst(), m_LogicalOp(m_Value(), m_Value()))) {
           Simplified = checkOrAndOpImpliedByOther(
