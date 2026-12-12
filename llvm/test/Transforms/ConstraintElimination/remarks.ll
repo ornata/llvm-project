@@ -100,6 +100,7 @@ bounds.fail:
 }
 
 ; Swift: if x < n { return x + 1 }; return 0
+; CHECK: remark: checks.swift:14:14: overflow check removed: x + 1 cannot overflow on this path
 define i64 @swift_overflow_check_removed(i64 %0, i64 %1) !dbg !30 {
 entry:
     #dbg_value(i64 %0, !32, !DIExpression(), !35)
@@ -122,6 +123,7 @@ done:
 }
 
 ; The same function without debug info.
+; ANALYSIS: remark: <unknown>:0:0: overflow check removed: this addition cannot overflow on this path
 define i64 @swift_overflow_check_removed_no_names(i64 %0, i64 %1) {
 entry:
   %2 = icmp slt i64 %0, %1

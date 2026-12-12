@@ -2475,6 +2475,32 @@ static StringRef getPredicateSymbol(CmpInst::Predicate Pred) {
   }
 }
 
+static StringRef getOperatorSymbol(Instruction::BinaryOps Opcode) {
+  switch (Opcode) {
+  case Instruction::Add:
+    return "+";
+  case Instruction::Sub:
+    return "-";
+  case Instruction::Mul:
+    return "*";
+  default:
+    llvm_unreachable("not an overflow intrinsic operation");
+  }
+}
+
+static StringRef getOperationNoun(Instruction::BinaryOps Opcode) {
+  switch (Opcode) {
+  case Instruction::Add:
+    return "addition";
+  case Instruction::Sub:
+    return "subtraction";
+  case Instruction::Mul:
+    return "multiplication";
+  default:
+    llvm_unreachable("not an overflow intrinsic operation");
+  }
+}
+
 namespace {
 /// Where a remark about an instruction is reported, and the inlined functions
 /// around that place.
@@ -2989,12 +3015,68 @@ static bool replaceOverflowUses(WithOverflowInst *II,
   return Changed;
 }
 
-static bool
-tryToSimplifyOverflowMath(WithOverflowInst *II, ConstraintInfo &Info,
-                          SmallVectorImpl<Instruction *> &ToRemove) {
+static void remarkOverflowCheckRemoved(OptimizationRemarkEmitter &ORE,
+                                       WithOverflowInst *II, Value *LHS,
+                                       Value *RHS, ConstraintInfo &Info,
+                                       const DominatorTree &DT) {
+  if (!ORE.allowExtraAnalysis(DEBUG_TYPE))
+    return;
+  RemarkPlace Place = getRemarkPlace(II);
+  Instruction::BinaryOps Opcode = II->getBinaryOp();
+  // Source code writes x - 20, which the IR holds as an add of -20.
+  const auto *C = dyn_cast<ConstantInt>(RHS);
+  bool FlipSign = II->isSigned() && C && C->isNegative() &&
+                  !C->isMinValue(/*IsSigned=*/true) &&
+                  Opcode != Instruction::Mul;
+  if (FlipSign)
+    Opcode = Opcode == Instruction::Add ? Instruction::Sub : Instruction::Add;
+  std::string LHSName = getSourceName(LHS, II->isSigned(), Place.Loc, II, DT);
+  std::string RHSName =
+      FlipSign ? toString(-C->getValue(), /*Radix=*/10, /*Signed=*/true)
+               : getSourceName(RHS, II->isSigned(), Place.Loc, II, DT);
+  bool Named = !LHSName.empty() && !RHSName.empty();
+  auto Describe = [&](DiagnosticInfoOptimizationBase &R) {
+    R << "overflow check removed: ";
+    if (Named) {
+      R << ore::NV("Expression", LHSName + " " +
+                                     getOperatorSymbol(Opcode).str() + " " +
+                                     RHSName);
+    } else {
+      R << "this " << getOperationNoun(Opcode);
+    }
+    R << " cannot overflow on this path";
+    appendPlace(R, Place);
+    R << ore::setExtraArgs() << ore::NV("Intrinsic", II->getCalledFunction())
+      << ore::NV("LHS", LHS) << ore::NV("RHS", RHS);
+  };
+  DiagnosticLocation Loc(Place.Loc);
+  if (Named) {
+    OptimizationRemark R(DEBUG_TYPE, "OverflowCheckRemoved", Loc,
+                         II->getParent());
+    Describe(R);
+    emitOnce(ORE, R, Place, Info);
+  } else {
+    OptimizationRemarkAnalysis R(DEBUG_TYPE, "OverflowCheckRemoved", Loc,
+                                 II->getParent());
+    Describe(R);
+    emitOnce(ORE, R, Place, Info);
+  }
+}
+
+static bool tryToSimplifyOverflowMath(WithOverflowInst *II,
+                                      ConstraintInfo &Info,
+                                      SmallVectorImpl<Instruction *> &ToRemove,
+                                      OptimizationRemarkEmitter &ORE,
+                                      const DominatorTree &DT) {
   if (!isKnownNoWrap(II, Info, II->isSigned()))
     return false;
-  return replaceOverflowUses(II, ToRemove);
+  // replaceOverflowUses may replace II's operands with poison.
+  Value *LHS = II->getLHS();
+  Value *RHS = II->getRHS();
+  if (!replaceOverflowUses(II, ToRemove))
+    return false;
+  remarkOverflowCheckRemoved(ORE, II, LHS, RHS, Info, DT);
+  return true;
 }
 
 static bool eliminateConstraints(Function &F, DominatorTree &DT, LoopInfo &LI,
@@ -3094,7 +3176,7 @@ static bool eliminateConstraints(Function &F, DominatorTree &DT, LoopInfo &LI,
       LLVM_DEBUG(dbgs() << "Processing condition to simplify: " << *Inst
                         << "\n");
       if (auto *II = dyn_cast<WithOverflowInst>(Inst)) {
-        Changed |= tryToSimplifyOverflowMath(II, Info, ToRemove);
+        Changed |= tryToSimplifyOverflowMath(II, Info, ToRemove, ORE, S.DT);
       } else if (match(Inst, m_ICmpLike(Pred, m_Value(A), m_Value(B)))) {
         bool Simplified = checkAndReplaceCondition(
             Pred, A, B, Inst, Info, CB.NumIn, CB.NumOut, CB.getContextInst(),
