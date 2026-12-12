@@ -14,6 +14,9 @@ declare void @llvm.trap()
 ; Rust: assert!(n <= a.len()); for i in 0..n { s += a[i]; }
 ; The slice length %a.1 is the length member of a in the debug info.
 ; CHECK: remark: checks.rs:13:28: comparison removed: i < a.length is known true on this path
+; The assert itself stays; its branch has no location, so the missed remark is
+; an analysis remark.
+; ANALYSIS: remark: <unknown>:0:0: check not proven: could not show this comparison holds on this path
 define i64 @rust_bounds_check_removed(ptr %a.0, i64 %a.1, i64 %n) !dbg !5 {
 start:
     #dbg_value(i64 %a.1, !10, !DIExpression(DW_OP_LLVM_fragment, 64, 64), !20)
@@ -53,6 +56,7 @@ bounds.fail:
 
 ; The same loop without debug info.
 ; ANALYSIS: remark: <unknown>:0:0: comparison removed: its result is known true on this path
+; ANALYSIS: remark: <unknown>:0:0: check not proven: could not show this comparison holds on this path
 define i64 @rust_bounds_check_removed_no_names(ptr %a.0, i64 %a.1, i64 %n) {
 start:
   %n.gt.len = icmp ugt i64 %n, %a.1
@@ -84,6 +88,7 @@ bounds.fail:
 }
 
 ; Rust: a[i], with nothing known about i.
+; ANALYSIS: remark: <unknown>:0:0: check not proven: could not show this comparison holds on this path
 define i64 @rust_bounds_check_kept(ptr %a.0, i64 %a.1, i64 %i) {
 start:
   %i.lt.len = icmp ult i64 %i, %a.1
@@ -145,6 +150,8 @@ done:
 }
 
 ; Swift: x + 1, with nothing known about x.
+; The overflow check stays: nothing bounds %0.
+; ANALYSIS: remark: <unknown>:0:0: overflow check not proven: could not show this addition cannot overflow on this path
 define i64 @swift_overflow_check_kept(i64 %0) {
 entry:
   %1 = call { i64, i1 } @llvm.sadd.with.overflow.i64(i64 %0, i64 1)

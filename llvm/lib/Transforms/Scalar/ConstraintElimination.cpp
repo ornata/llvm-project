@@ -2354,7 +2354,6 @@ static std::optional<bool> isLatestInBlock(const DbgVariableRecord &Record,
   }
   return std::nullopt;
 }
-
 /// \returns true if \p Record still describes its variable at \p CheckInst: no
 /// later record of the same variable, in the same inlined copy, gives it
 /// another value on the way from \p Record to \p CheckInst. \p Record must
@@ -3075,13 +3074,269 @@ static void remarkOverflowCheckRemoved(OptimizationRemarkEmitter &ORE,
   }
 }
 
+/// \returns true if \p BB is a trap: it calls something, such as llvm.trap or a
+/// panic function, and ends in unreachable. A block that only ends in
+/// unreachable states an assumption, not a check.
+static bool isTrapBlock(const BasicBlock *BB) {
+  return isa<UnreachableInst>(BB->getTerminator()) &&
+         any_of(*BB, IsaPred<CallBase>);
+}
+
+/// \returns the value the condition at \p U must have to avoid a trap, or
+/// std::nullopt if no branch on it leads to one. Sets \p Branch, if not null,
+/// to that branch.
+static std::optional<bool>
+getValueAvoidingTrap(const Use &U, const Instruction **Branch = nullptr) {
+  const User *Usr = U.getUser();
+  bool ThroughAnd = false;
+  bool ThroughOr = false;
+  while (Usr->hasOneUse() && match(Usr, m_LogicalOp(m_Value(), m_Value()))) {
+    ThroughAnd |= match(Usr, m_LogicalAnd());
+    ThroughOr |= match(Usr, m_LogicalOr());
+    Usr = *Usr->user_begin();
+  }
+  const auto *Br = dyn_cast<CondBrInst>(Usr);
+  if (!Br)
+    return std::nullopt;
+  bool TrapIfTrue = isTrapBlock(Br->getSuccessor(0));
+  bool TrapIfFalse = isTrapBlock(Br->getSuccessor(1));
+  // Only an OR of conditions traps when one of them is true, and only an AND
+  // traps when one of them is false.
+  if (TrapIfTrue == TrapIfFalse || (TrapIfTrue ? ThroughAnd : ThroughOr))
+    return std::nullopt;
+  if (Branch)
+    *Branch = Br;
+  return TrapIfFalse;
+}
+
+/// \returns true if a use of \p Cond decides \p Branch, a branch to a trap
+/// that \p Cond avoids by having \p ValueAvoidingTrap.
+static bool decidesTrapBranch(const Value *Cond, bool ValueAvoidingTrap,
+                              const Instruction *Branch) {
+  return any_of(Cond->uses(), [&](const Use &U) {
+    const Instruction *Decided;
+    return getValueAvoidingTrap(U, &Decided) ==
+               std::optional(ValueAvoidingTrap) &&
+           Decided == Branch;
+  });
+}
+
+/// \returns the branch to a trap that the overflow bit of \p II decides, or
+/// null.
+static const Instruction *getOverflowTrapBranch(const WithOverflowInst *II) {
+  for (const User *Usr : II->users()) {
+    if (!match(Usr, m_ExtractValue<1>(m_Value())))
+      continue;
+    for (const Use &U : Usr->uses()) {
+      const Instruction *Branch;
+      if (getValueAvoidingTrap(U, &Branch) == std::optional(false))
+        return Branch;
+    }
+  }
+  return nullptr;
+}
+
+/// \returns true if the overflow bit of \p II decides \p Branch, a branch to a
+/// trap.
+static bool overflowDecidesTrapBranch(const WithOverflowInst *II,
+                                      const Instruction *Branch) {
+  return any_of(II->users(), [&](const User *Usr) {
+    return match(Usr, m_ExtractValue<1>(m_Value())) &&
+           decidesTrapBranch(Usr, /*ValueAvoidingTrap=*/false, Branch);
+  });
+}
+
+namespace {
+/// Missed remarks for checks guarding a trap that this pass could not prove.
+/// A remark is built when the check fails and emitted at the end of the
+/// function if the check still decides the same branch to a trap.
+class MissedCheckRemarks {
+  struct Pending {
+    /// The compare or the overflow intrinsic.
+    Instruction *Check;
+    /// For a compare, the value it must have to avoid the trap.
+    bool ValueAvoidingTrap;
+    /// The branch to the trap that the check decides.
+    const Instruction *Branch;
+    RemarkPlace Place;
+    std::unique_ptr<DiagnosticInfoOptimizationBase> Remark;
+  };
+
+  OptimizationRemarkEmitter &ORE;
+  const DominatorTree &DT;
+  const LoopInfo &LI;
+  ConstraintInfo &Info;
+  bool Enabled;
+  SmallVector<Pending> Remarks;
+
+  void describeLoops(DiagnosticInfoOptimizationBase &R,
+                     const Instruction *Branch) const;
+  void add(Instruction *Check, bool ValueAvoidingTrap,
+           const Instruction *Branch, RemarkPlace Place, bool Named,
+           function_ref<void(DiagnosticInfoOptimizationBase &)> Describe);
+
+public:
+  MissedCheckRemarks(OptimizationRemarkEmitter &ORE, const DominatorTree &DT,
+                     const LoopInfo &LI, ConstraintInfo &Info)
+      : ORE(ORE), DT(DT), LI(LI), Info(Info),
+        Enabled(ORE.allowExtraAnalysis(DEBUG_TYPE)) {}
+
+  /// Records the compare at \p U unless this pass proved it there, as
+  /// \p Proven says.
+  void compareChecked(const Use &U, CmpPredicate Pred, Value *A, Value *B,
+                      bool Proven);
+  /// Records \p II, whose overflow bit this pass could not prove false.
+  void overflowCheckNotProven(WithOverflowInst *II);
+  /// Emits the remarks whose checks still decide their branch to a trap,
+  /// unless the check is in \p ToRemove.
+  void emit(ArrayRef<Instruction *> ToRemove);
+};
+} // namespace
+
+/// \returns \p A \p Pred \p B in source terms, or an empty string if either
+/// operand has no name, or both have the same name but are different values.
+static std::string getSourceCondition(CmpPredicate Pred, Value *A, Value *B,
+                                      const DILocation *At,
+                                      const Instruction *CheckInst,
+                                      const DominatorTree &DT) {
+  bool IsSigned = !ICmpInst::isUnsigned(Pred);
+  std::string LHS = getSourceName(A, IsSigned, At, CheckInst, DT);
+  std::string RHS = getSourceName(B, IsSigned, At, CheckInst, DT);
+  // Two values of one variable, such as before and after an update, or in two
+  // iterations, would read as a comparison of the variable with itself.
+  if (LHS.empty() || RHS.empty() || (LHS == RHS && A != B))
+    return "";
+  return LHS + " " + getPredicateSymbol(Pred).str() + " " + RHS;
+}
+
+void MissedCheckRemarks::add(
+    Instruction *Check, bool ValueAvoidingTrap, const Instruction *Branch,
+    RemarkPlace Place, bool Named,
+    function_ref<void(DiagnosticInfoOptimizationBase &)> Describe) {
+  DiagnosticLocation Loc(Place.Loc);
+  const char *Name = isa<WithOverflowInst>(Check) ? "OverflowCheckNotProven"
+                                                  : "CheckNotProven";
+  std::unique_ptr<DiagnosticInfoOptimizationBase> R;
+  // As for removed checks, a remark that cannot name the check in source terms
+  // is an analysis remark.
+  if (Named)
+    R = std::make_unique<OptimizationRemarkMissed>(DEBUG_TYPE, Name, Loc,
+                                                   Check->getParent());
+  else
+    R = std::make_unique<OptimizationRemarkAnalysis>(DEBUG_TYPE, Name, Loc,
+                                                     Check->getParent());
+  Describe(*R);
+  Remarks.push_back({Check, ValueAvoidingTrap, Branch, Place, std::move(R)});
+}
+
+void MissedCheckRemarks::describeLoops(DiagnosticInfoOptimizationBase &R,
+                                       const Instruction *Branch) const {
+  unsigned Depth = LI.getLoopDepth(Branch->getParent());
+  if (Depth == 1)
+    R << " (in a loop)";
+  else if (Depth > 1)
+    R << " (in " << ore::NV("LoopDepth", Depth) << " nested loops)";
+}
+
+void MissedCheckRemarks::compareChecked(const Use &U, CmpPredicate Pred,
+                                        Value *A, Value *B, bool Proven) {
+  if (!Enabled || Proven)
+    return;
+  auto *Check = cast<Instruction>(U.get());
+  const Instruction *Branch = nullptr;
+  std::optional<bool> ValueAvoidingTrap = getValueAvoidingTrap(U, &Branch);
+  // The AND or OR that U is in may have been folded away, leaving the compare
+  // on the branch through another use.
+  for (const Use &Other : Check->uses()) {
+    if (ValueAvoidingTrap)
+      break;
+    ValueAvoidingTrap = getValueAvoidingTrap(Other, &Branch);
+  }
+  if (!ValueAvoidingTrap)
+    return;
+  // Name the comparison that must hold for the trap to be avoided.
+  CmpPredicate Needed = *ValueAvoidingTrap
+                            ? Pred
+                            : CmpPredicate(CmpInst::getInversePredicate(Pred));
+  RemarkPlace Place = getRemarkPlace(Branch);
+  std::string Condition =
+      getSourceCondition(Needed, A, B, Place.Loc, Check, DT);
+  bool Named = !Condition.empty() && Place.Loc && hasSourceLine(Place.Loc);
+  add(Check, *ValueAvoidingTrap, Branch, Place, Named,
+      [&](DiagnosticInfoOptimizationBase &R) {
+        R << "check not proven: could not show ";
+        if (Named)
+          R << ore::NV("Condition", Condition);
+        else
+          R << "this comparison holds";
+        R << " on this path";
+        describeLoops(R, Branch);
+        appendPlace(R, Place);
+        R << ore::setExtraArgs()
+          << ore::NV("Predicate", CmpInst::getPredicateName(Needed))
+          << ore::NV("LHS", A) << ore::NV("RHS", B);
+      });
+}
+
+void MissedCheckRemarks::overflowCheckNotProven(WithOverflowInst *II) {
+  if (!Enabled)
+    return;
+  const Instruction *Branch = getOverflowTrapBranch(II);
+  if (!Branch)
+    return;
+  RemarkPlace Place = getRemarkPlace(Branch);
+  Value *LHS = II->getLHS();
+  Value *RHS = II->getRHS();
+  Instruction::BinaryOps Opcode;
+  std::string Expression =
+      getOverflowExpression(II, LHS, RHS, Place.Loc, DT, Opcode);
+  // Outside loops an overflow check is mostly validation of inputs, which only
+  // wrapping arithmetic could remove.
+  bool Named = !Expression.empty() && Place.Loc && hasSourceLine(Place.Loc) &&
+               LI.getLoopDepth(Branch->getParent()) > 0;
+  add(II, /*ValueAvoidingTrap=*/false, Branch, Place, Named,
+      [&](DiagnosticInfoOptimizationBase &R) {
+        R << "overflow check not proven: could not show ";
+        if (Named)
+          R << ore::NV("Expression", Expression);
+        else
+          R << "this " << getOperationNoun(Opcode);
+        R << " cannot overflow on this path";
+        describeLoops(R, Branch);
+        appendPlace(R, Place);
+        R << ore::setExtraArgs()
+          << ore::NV("Intrinsic", II->getCalledFunction())
+          << ore::NV("LHS", LHS) << ore::NV("RHS", RHS);
+      });
+}
+
+void MissedCheckRemarks::emit(ArrayRef<Instruction *> ToRemove) {
+  if (Remarks.empty())
+    return;
+  SmallPtrSet<Instruction *, 8> Removed(llvm::from_range, ToRemove);
+  for (Pending &P : Remarks) {
+    if (Removed.contains(P.Check))
+      continue;
+    bool StillDecides =
+        isa<WithOverflowInst>(P.Check)
+            ? overflowDecidesTrapBranch(cast<WithOverflowInst>(P.Check),
+                                        P.Branch)
+            : decidesTrapBranch(P.Check, P.ValueAvoidingTrap, P.Branch);
+    if (StillDecides)
+      emitOnce(ORE, *P.Remark, P.Place, Info);
+  }
+}
+
 static bool tryToSimplifyOverflowMath(WithOverflowInst *II,
                                       ConstraintInfo &Info,
                                       SmallVectorImpl<Instruction *> &ToRemove,
                                       OptimizationRemarkEmitter &ORE,
-                                      const DominatorTree &DT) {
-  if (!isKnownNoWrap(II, Info, II->isSigned()))
+                                      const DominatorTree &DT,
+                                      MissedCheckRemarks &Missed) {
+  if (!isKnownNoWrap(II, Info, II->isSigned())) {
+    Missed.overflowCheckNotProven(II);
     return false;
+  }
   // replaceOverflowUses may replace II's operands with poison.
   Value *LHS = II->getLHS();
   Value *RHS = II->getRHS();
@@ -3152,6 +3407,7 @@ static bool eliminateConstraints(Function &F, DominatorTree &DT, LoopInfo &LI,
   // Finally, process ordered worklist and eliminate implied conditions.
   SmallVector<StackEntry, 16> DFSInStack;
   SmallVector<ReproducerEntry> ReproducerCondStack;
+  MissedCheckRemarks Missed(ORE, S.DT, LI, Info);
   for (FactOrCheck &CB : S.WorkList) {
     // First, pop entries from the stack that are out-of-scope for CB. Remove
     // the corresponding entry from the constraint system.
@@ -3188,7 +3444,8 @@ static bool eliminateConstraints(Function &F, DominatorTree &DT, LoopInfo &LI,
       LLVM_DEBUG(dbgs() << "Processing condition to simplify: " << *Inst
                         << "\n");
       if (auto *II = dyn_cast<WithOverflowInst>(Inst)) {
-        Changed |= tryToSimplifyOverflowMath(II, Info, ToRemove, ORE, S.DT);
+        Changed |=
+            tryToSimplifyOverflowMath(II, Info, ToRemove, ORE, S.DT, Missed);
       } else if (match(Inst, m_ICmpLike(Pred, m_Value(A), m_Value(B)))) {
         bool Simplified = checkAndReplaceCondition(
             Pred, A, B, Inst, Info, CB.NumIn, CB.NumOut, CB.getContextInst(),
@@ -3199,6 +3456,7 @@ static bool eliminateConstraints(Function &F, DominatorTree &DT, LoopInfo &LI,
               CB, Info, ReproducerModule.get(), ReproducerCondStack, DFSInStack,
               ToRemove);
         }
+        Missed.compareChecked(*CB.U, Pred, A, B, Simplified);
         Changed |= Simplified;
       } else if (auto *MinMax = dyn_cast<MinMaxIntrinsic>(Inst)) {
         Changed |= checkAndReplaceMinMax(MinMax, Info, ToRemove);
@@ -3457,6 +3715,7 @@ static bool eliminateConstraints(Function &F, DominatorTree &DT, LoopInfo &LI,
          "updates to CS and DFSInStack are out of sync");
 #endif
 
+  Missed.emit(ToRemove);
   for (Instruction *I : ToRemove)
     I->eraseFromParent();
   return Changed;
