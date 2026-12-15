@@ -405,6 +405,76 @@ static bool replaceFoldableUses(Instruction *Cond, Value *ToVal,
   return Changed;
 }
 
+namespace {
+/// Why an instruction cannot be duplicated.
+enum class DuplicationBlocker {
+  None,
+  UsedToken,
+  NoDuplicateCall,
+  ConvergentCall
+};
+} // namespace
+
+/// Given \p I in \p BB, \returns why \p I cannot be duplicated, or
+/// DuplicationBlocker::None if it can.
+static DuplicationBlocker getDuplicationBlocker(const Instruction &I,
+                                                const BasicBlock *BB) {
+  // Bail out if this instruction gives back a token type, it is not possible
+  // to duplicate it if it is used outside this BB.
+  if (I.getType()->isTokenTy() && I.isUsedOutsideOfBlock(BB))
+    return DuplicationBlocker::UsedToken;
+
+  // Blocks with NoDuplicate are modelled as having infinite cost, so they
+  // are never duplicated.
+  if (const auto *CI = dyn_cast<CallInst>(&I)) {
+    if (CI->cannotDuplicate())
+      return DuplicationBlocker::NoDuplicateCall;
+    if (CI->isConvergent())
+      return DuplicationBlocker::ConvergentCall;
+  }
+  return DuplicationBlocker::None;
+}
+
+/// \returns the cost of duplicating \p I.
+static unsigned getInstructionDuplicationCost(const TargetTransformInfo *TTI,
+                                              const Instruction &I) {
+  if (TTI->getInstructionCost(&I, TargetTransformInfo::TCK_SizeAndLatency) ==
+      TargetTransformInfo::TCC_Free)
+    return 0;
+
+  // All other instructions count for at least one unit.
+  //
+  // Calls are more expensive.  If they are non-intrinsic calls, we model them
+  // as having cost of 4.  If they are a non-vector intrinsic, we model them
+  // as having cost of 2 total, and if they are a vector intrinsic, we model
+  // them as having cost 1.
+  if (const auto *CI = dyn_cast<CallInst>(&I)) {
+    if (!isa<IntrinsicInst>(CI))
+      return 4;
+    if (!CI->getType()->isVectorTy())
+      return 2;
+  }
+  return 1;
+}
+
+/// Given \p StopAt, where duplicating its block stops, \returns the discount
+/// on the cost of that duplication.
+static unsigned getDuplicationBonus(const Instruction *StopAt) {
+  if (StopAt != StopAt->getParent()->getTerminator())
+    return 0;
+
+  // Threading through a switch statement is particularly profitable.  If this
+  // block ends in a switch, decrease its cost to make it more likely to
+  // happen.
+  if (isa<SwitchInst>(StopAt))
+    return 6;
+
+  // The same holds for indirect branches, but slightly more so.
+  if (isa<IndirectBrInst>(StopAt))
+    return 8;
+  return 0;
+}
+
 /// Return the cost of duplicating a piece of this block from first non-phi
 /// and before StopAt instruction to thread across it. Stop scanning the block
 /// when exceeding the threshold. If duplication is impossible, returns ~0U.
@@ -435,18 +505,7 @@ static unsigned getJumpThreadDuplicationCost(const ScalarOptions &Opts,
   // FIXME: THREADING will delete values that are just used to compute the
   // branch, so they shouldn't count against the duplication cost.
 
-  unsigned Bonus = 0;
-  if (BB->getTerminator() == StopAt) {
-    // Threading through a switch statement is particularly profitable.  If this
-    // block ends in a switch, decrease its cost to make it more likely to
-    // happen.
-    if (isa<SwitchInst>(StopAt))
-      Bonus = 6;
-
-    // The same holds for indirect branches, but slightly more so.
-    if (isa<IndirectBrInst>(StopAt))
-      Bonus = 8;
-  }
+  unsigned Bonus = getDuplicationBonus(StopAt);
 
   // Bump the threshold up so the early exit from the loop doesn't skip the
   // terminator-based Size adjustment at the end.
@@ -461,34 +520,10 @@ static unsigned getJumpThreadDuplicationCost(const ScalarOptions &Opts,
     if (Size > Threshold)
       return Size;
 
-    // Bail out if this instruction gives back a token type, it is not possible
-    // to duplicate it if it is used outside this BB.
-    if (I->getType()->isTokenTy() && I->isUsedOutsideOfBlock(BB))
+    if (getDuplicationBlocker(*I, BB) != DuplicationBlocker::None)
       return ~0U;
 
-    // Blocks with NoDuplicate are modelled as having infinite cost, so they
-    // are never duplicated.
-    if (const CallInst *CI = dyn_cast<CallInst>(I))
-      if (CI->cannotDuplicate() || CI->isConvergent())
-        return ~0U;
-
-    if (TTI->getInstructionCost(&*I, TargetTransformInfo::TCK_SizeAndLatency) ==
-        TargetTransformInfo::TCC_Free)
-      continue;
-
-    // All other instructions count for at least one unit.
-    ++Size;
-
-    // Calls are more expensive.  If they are non-intrinsic calls, we model them
-    // as having cost of 4.  If they are a non-vector intrinsic, we model them
-    // as having cost of 2 total, and if they are a vector intrinsic, we model
-    // them as having cost 1.
-    if (const CallInst *CI = dyn_cast<CallInst>(I)) {
-      if (!isa<IntrinsicInst>(CI))
-        Size += 3;
-      else if (!CI->getType()->isVectorTy())
-        Size += 1;
-    }
+    Size += getInstructionDuplicationCost(TTI, *I);
   }
 
   return Size > Bonus ? Size - Bonus : 0;
