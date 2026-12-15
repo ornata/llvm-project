@@ -85,6 +85,19 @@ private:
     CallMayAccessDest,
   };
 
+  /// Whether a call can read the source of a copy into one of its arguments
+  /// directly, and if not, the first check that failed.
+  enum class ImmutArgResult {
+    /// The call can read the source, and now does.
+    Applicable,
+    /// Nothing known about the callee would change this.
+    NotApplicable,
+    /// The call may keep a pointer to the argument.
+    ArgCaptured,
+    /// The call may write the argument through another pointer.
+    ArgMayBeModified,
+  };
+
   // Helper functions
   bool runImpl(Function &F, TargetLibraryInfo *TLI, AAResults *AA,
                AssumptionCache *AC, DominatorTree *DT, PostDominatorTree *PDT,
@@ -113,7 +126,8 @@ private:
                                   BatchAAResults &BAA);
   bool processByValArgument(CallBase &CB, unsigned ArgNo);
   bool processImmutArgument(CallBase &CB, unsigned ArgNo);
-  bool checkImmutArgument(CallBase &CB, unsigned ArgNo, MemCpyInst *&MDep);
+  ImmutArgResult checkImmutArgument(CallBase &CB, unsigned ArgNo,
+                                    MemCpyInst *&MDep);
   bool checkImmutArgumentCopy(CallBase &CB, Value *ImmutArg, AllocaInst *AI,
                               const std::optional<TypeSize> &AllocaSize,
                               MemCpyInst *MDep, MemoryUseOrDef *CallAccess,
