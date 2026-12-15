@@ -625,8 +625,19 @@ public:
 /// starting at a particular offset before splittable slices.
 class AllocaSlices {
 public:
-  /// Construct the slices of a particular alloca.
-  AllocaSlices(const DataLayout &DL, AllocaInst &AI);
+  /// A use of the alloca that keeps its slices from being fully built, or
+  /// limits SROA to forwarding stored values to loads.
+  struct Blocker {
+    Instruction *I;
+    Use *U;
+    bool IsOffsetKnown;
+    bool IsReadOnly;
+  };
+
+  /// Construct the slices of a particular alloca. If \p TrackBlockers, also
+  /// record every use that blocks them, rather than only the first.
+  AllocaSlices(const DataLayout &DL, AllocaInst &AI,
+               bool TrackBlockers = false);
 
   /// Test whether a pointer to the allocation escapes our analysis.
   ///
@@ -634,6 +645,10 @@ public:
   /// ignored.
   bool isEscaped() const { return PointerEscapingInstr; }
   bool isEscapedReadOnly() const { return PointerEscapingInstrReadOnly; }
+
+  /// Access the uses that block the slices. This is empty unless the
+  /// constructor was asked to track them.
+  ArrayRef<Blocker> getBlockers() const { return Blockers; }
 
   /// Support for iterating over the slices.
   /// @{
@@ -715,6 +730,9 @@ private:
   /// alloca. This will be null if the alloca slices are analyzed successfully.
   Instruction *PointerEscapingInstr;
   Instruction *PointerEscapingInstrReadOnly;
+
+  /// The uses that block the slices, when the constructor tracks them.
+  SmallVector<Blocker, 2> Blockers;
 
   /// The slices of the alloca.
   ///
@@ -1060,12 +1078,52 @@ class AllocaSlices::SliceBuilder : public PtrUseVisitor<SliceBuilder> {
   /// Set to de-duplicate dead instructions found in the use walk.
   SmallPtrSet<Instruction *, 4> VisitedDeadInsts;
 
+  /// Whether to record every blocker and keep walking past an abort.
+  const bool TrackBlockers;
+
+  /// The first instruction that aborted the walk, if it kept walking.
+  Instruction *FirstAbort = nullptr;
+
 public:
-  SliceBuilder(const DataLayout &DL, AllocaInst &AI, AllocaSlices &AS)
+  SliceBuilder(const DataLayout &DL, AllocaInst &AI, AllocaSlices &AS,
+               bool TrackBlockers)
       : PtrUseVisitor<SliceBuilder>(DL),
-        AllocSize(AI.getAllocationSize(DL)->getFixedValue()), AS(AS) {}
+        AllocSize(AI.getAllocationSize(DL)->getFixedValue()), AS(AS),
+        TrackBlockers(TrackBlockers) {}
+
+  /// \returns the first instruction that aborted the walk, or null if the walk
+  /// ended on the abort or did not abort.
+  Instruction *getFirstAbortAfterContinuing() const { return FirstAbort; }
 
 private:
+  /// Visit \p I. When tracking blockers, record each use it blocks, and keep
+  /// walking after an abort so that later blockers are seen too.
+  void visit(Instruction *I) {
+    if (!TrackBlockers)
+      return InstVisitor<SliceBuilder>::visit(I);
+
+    PtrInfo Before = PI;
+    PI = PtrInfo();
+    InstVisitor<SliceBuilder>::visit(I);
+    PtrInfo After = PI;
+    PI = Before;
+    if (After.isEscaped())
+      PI.setEscaped(After.getEscapingInst());
+    if (After.isEscapedReadOnly())
+      PI.setEscapedReadOnly(After.getEscapedReadOnlyInst());
+    if (After.isAborted() && !FirstAbort)
+      FirstAbort = After.getAbortingInst();
+
+    Instruction *Blocker = After.getEscapedReadOnlyInst();
+    if (After.isEscaped())
+      Blocker = After.getEscapingInst();
+    if (After.isAborted())
+      Blocker = After.getAbortingInst();
+    if (Blocker)
+      AS.Blockers.push_back({Blocker, U, IsOffsetKnown,
+                             !After.isEscaped() && !After.isAborted()});
+  }
+
   void markAsDead(Instruction &I) {
     if (VisitedDeadInsts.insert(&I).second)
       AS.DeadUsers.push_back(&I);
@@ -1439,14 +1497,17 @@ private:
   }
 };
 
-AllocaSlices::AllocaSlices(const DataLayout &DL, AllocaInst &AI)
+AllocaSlices::AllocaSlices(const DataLayout &DL, AllocaInst &AI,
+                           bool TrackBlockers)
     :
 #if !defined(NDEBUG) || defined(LLVM_ENABLE_DUMP)
       AI(AI),
 #endif
       PointerEscapingInstr(nullptr), PointerEscapingInstrReadOnly(nullptr) {
-  SliceBuilder PB(DL, AI, *this);
+  SliceBuilder PB(DL, AI, *this, TrackBlockers);
   SliceBuilder::PtrInfo PtrI = PB.visitPtr(AI);
+  if (PB.getFirstAbortAfterContinuing())
+    PtrI.setAborted(PB.getFirstAbortAfterContinuing());
   if (PtrI.isEscaped() || PtrI.isAborted()) {
     // FIXME: We should sink the escape vs. abort info into the caller nicely,
     // possibly by just storing the PtrInfo in the AllocaSlices.
