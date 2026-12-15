@@ -2181,40 +2181,55 @@ static void addColdAttrs(const SCCNodeSet &SCCNodes,
   }
 }
 
-static bool functionWillReturn(const Function &F) {
+/// The reason a function is, or is not, inferred to return.
+enum class WillReturnStatus {
+  /// The function returns.
+  WillReturn,
+  /// The function has no definition that is known to be the one at link time.
+  NotExact,
+  /// The function has a loop and does not only read memory, or is not
+  /// must-progress.
+  HasLoop,
+  /// A call in a function without loops may not return.
+  MayNotReturn,
+};
+
+static WillReturnStatus getWillReturnStatus(const Function &F) {
   // We can infer and propagate function attributes only when we know that the
   // definition we'll get at link time is *exactly* the definition we see now.
   // For more details, see GlobalValue::mayBeDerefined.
   if (!F.hasExactDefinition())
-    return false;
+    return WillReturnStatus::NotExact;
 
   // Must-progress function without side-effects must return.
   if (F.mustProgress() && F.onlyReadsMemory())
-    return true;
+    return WillReturnStatus::WillReturn;
 
   // Can only analyze functions with a definition.
   if (F.isDeclaration())
-    return false;
+    return WillReturnStatus::NotExact;
 
   // Functions with loops require more sophisticated analysis, as the loop
   // may be infinite. For now, don't try to handle them.
   SmallVector<std::pair<const BasicBlock *, const BasicBlock *>> Backedges;
   FindFunctionBackedges(F, Backedges);
   if (!Backedges.empty())
-    return false;
+    return WillReturnStatus::HasLoop;
 
   // If there are no loops, then the function is willreturn if all calls in
   // it are willreturn.
-  return all_of(instructions(F), [](const Instruction &I) {
-    return I.willReturn();
-  });
+  if (all_of(instructions(F),
+             [](const Instruction &I) { return I.willReturn(); }))
+    return WillReturnStatus::WillReturn;
+  return WillReturnStatus::MayNotReturn;
 }
 
 // Set the willreturn function attribute if possible.
 static void addWillReturn(const SCCNodeSet &SCCNodes,
                           SmallPtrSet<Function *, 8> &Changed) {
   for (Function *F : SCCNodes) {
-    if (!F || F->willReturn() || !functionWillReturn(*F))
+    if (!F || F->willReturn() ||
+        getWillReturnStatus(*F) != WillReturnStatus::WillReturn)
       continue;
 
     F->setWillReturn();
