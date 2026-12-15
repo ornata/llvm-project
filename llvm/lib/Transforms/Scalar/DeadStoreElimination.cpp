@@ -51,6 +51,7 @@
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/MemorySSAUpdater.h"
 #include "llvm/Analysis/MustExecute.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -905,6 +906,9 @@ struct DSEState {
   /// Opts.dse_memoryssa_path_check_limit unless a walk is replayed.
   unsigned PathCheckLimit;
 
+  /// Receives the pass's remarks; with none, no remark is built.
+  OptimizationRemarkEmitter *ORE;
+
   /// Why a walk of getDomMemoryDef stopped without a write to remove.
   enum class StopKind {
     /// For any other reason.
@@ -968,7 +972,8 @@ struct DSEState {
   // Class contains self-reference, make sure it's not copied/moved.
   DSEState(const ScalarOptions &Opts, Function &F, AliasAnalysis &AA,
            MemorySSA &MSSA, DominatorTree &DT, PostDominatorTree &PDT,
-           const TargetLibraryInfo &TLI, const CycleInfo &CI);
+           const TargetLibraryInfo &TLI, const CycleInfo &CI,
+           OptimizationRemarkEmitter *ORE);
   DSEState(const DSEState &) = delete;
   DSEState &operator=(const DSEState &) = delete;
 
@@ -1160,10 +1165,11 @@ static bool isFuncLocalAndNotCaptured(Value *Arg, const CallBase *CB,
 
 DSEState::DSEState(const ScalarOptions &Opts, Function &F, AliasAnalysis &AA,
                    MemorySSA &MSSA, DominatorTree &DT, PostDominatorTree &PDT,
-                   const TargetLibraryInfo &TLI, const CycleInfo &CI)
+                   const TargetLibraryInfo &TLI, const CycleInfo &CI,
+                   OptimizationRemarkEmitter *ORE)
     : Opts(Opts), F(F), AA(AA), EA(DT, nullptr, &CI), BatchAA(AA, &EA),
       MSSA(MSSA), DT(DT), PDT(PDT), TLI(TLI), DL(F.getDataLayout()), CI(CI),
-      PathCheckLimit(Opts.dse_memoryssa_path_check_limit) {
+      PathCheckLimit(Opts.dse_memoryssa_path_check_limit), ORE(ORE) {
   // Collect blocks with throwing instructions not modeled in MemorySSA and
   // alloc-like objects.
   unsigned PO = 0;
@@ -2818,10 +2824,11 @@ bool DSEState::eliminateDeadDefs(const MemoryDefWrapper &KillingDefWrapper) {
 static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
                                 DominatorTree &DT, PostDominatorTree &PDT,
                                 const TargetLibraryInfo &TLI,
-                                const CycleInfo &CI) {
+                                const CycleInfo &CI,
+                                OptimizationRemarkEmitter *ORE) {
   const ScalarOptions &Opts = getScalarOptions(F);
   bool MadeChange = false;
-  DSEState State(Opts, F, AA, MSSA, DT, PDT, TLI, CI);
+  DSEState State(Opts, F, AA, MSSA, DT, PDT, TLI, CI, ORE);
   // For each store:
   for (unsigned I = 0; I < State.MemDefs.size(); I++) {
     MemoryDef *KillingDef = State.MemDefs[I];
@@ -2862,7 +2869,12 @@ PreservedAnalyses DSEPass::run(Function &F, FunctionAnalysisManager &AM) {
   PostDominatorTree &PDT = AM.getResult<PostDominatorTreeAnalysis>(F);
   CycleInfo &CI = AM.getResult<CycleAnalysis>(F);
 
-  bool Changed = eliminateDeadStores(F, AA, MSSA, DT, PDT, TLI, CI);
+  OptimizationRemarkEmitter *ORE =
+      OptimizationRemarkEmitter::allowExtraAnalysis(F, DEBUG_TYPE)
+          ? &AM.getResult<OptimizationRemarkEmitterAnalysis>(F)
+          : nullptr;
+
+  bool Changed = eliminateDeadStores(F, AA, MSSA, DT, PDT, TLI, CI, ORE);
 
 #ifdef LLVM_ENABLE_STATS
   if (AreStatisticsEnabled())
@@ -2903,7 +2915,8 @@ public:
         getAnalysis<PostDominatorTreeWrapperPass>().getPostDomTree();
     CycleInfo &CI = getAnalysis<CycleInfoWrapperPass>().getResult();
 
-    bool Changed = eliminateDeadStores(F, AA, MSSA, DT, PDT, TLI, CI);
+    bool Changed =
+        eliminateDeadStores(F, AA, MSSA, DT, PDT, TLI, CI, /*ORE=*/nullptr);
 
 #ifdef LLVM_ENABLE_STATS
     if (AreStatisticsEnabled())
