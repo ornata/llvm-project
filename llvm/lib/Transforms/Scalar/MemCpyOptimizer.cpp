@@ -909,6 +909,16 @@ bool MemCpyOptPass::processMemSetPattern(MemSetPatternInst *MSP,
   return false;
 }
 
+/// The call that writes the source of a copy, and what moving the destination
+/// of the copy into the call takes.
+struct MemCpyOptPass::CallSlotPlan {
+  CallInst *C;
+  AllocaInst *SrcAlloca;
+  Instruction *SkippedLifetimeStart;
+  bool IsDestSufficientlyAligned;
+  bool NeedMoveGEP;
+};
+
 /// Takes a memcpy and a call that it depends on,
 /// and checks for the possibility of a call slot optimization by having
 /// the call write its result directly into the destination of the memcpy.
@@ -1143,32 +1153,44 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
         cpySrc->getType() != C->getArgOperand(ArgI)->getType())
       return false;
 
-  // All the checks have passed, so do the transformation.
-  bool changedArgument = false;
-  for (unsigned ArgI = 0; ArgI < C->arg_size(); ++ArgI)
-    if (C->getArgOperand(ArgI)->stripPointerCasts() == cpySrc) {
-      changedArgument = true;
-      C->setArgOperand(ArgI, cpyDest);
-    }
-
-  if (!changedArgument)
+  if (none_of(C->args(),
+              [&](Use &U) { return U->stripPointerCasts() == cpySrc; }))
     return false;
 
+  // All the checks have passed, so do the transformation.
+  rewriteCallSlot({C, srcAlloca, SkippedLifetimeStart,
+                   isDestSufficientlyAligned, NeedMoveGEP},
+                  cpyLoad, cpyStore, cpyDest, cpySrc);
+  return true;
+}
+
+/// Given \p Plan, the call that writes the source of a copy and what moving the
+/// destination into it takes, and the copy's \p cpyLoad, \p cpyStore, \p
+/// cpyDest and \p cpySrc, makes the call write \p cpyDest instead of \p cpySrc.
+void MemCpyOptPass::rewriteCallSlot(const CallSlotPlan &Plan,
+                                    Instruction *cpyLoad, Instruction *cpyStore,
+                                    Value *cpyDest, Value *cpySrc) {
+  CallInst *C = Plan.C;
+  for (unsigned ArgI = 0; ArgI < C->arg_size(); ++ArgI)
+    if (C->getArgOperand(ArgI)->stripPointerCasts() == cpySrc)
+      C->setArgOperand(ArgI, cpyDest);
+
   // If the destination wasn't sufficiently aligned then increase its alignment.
-  if (!isDestSufficientlyAligned) {
+  if (!Plan.IsDestSufficientlyAligned) {
     assert(isa<AllocaInst>(cpyDest) && "Can only increase alloca alignment!");
     AllocaInst *DestAlloca = cast<AllocaInst>(cpyDest);
-    DestAlloca->setAlignment(std::max(DestAlloca->getAlign(), srcAlign));
+    DestAlloca->setAlignment(
+        std::max(DestAlloca->getAlign(), Plan.SrcAlloca->getAlign()));
   }
 
-  if (NeedMoveGEP) {
+  if (Plan.NeedMoveGEP) {
     auto *GEP = dyn_cast<GetElementPtrInst>(cpyDest);
     GEP->moveBefore(C->getIterator());
   }
 
-  if (SkippedLifetimeStart) {
-    SkippedLifetimeStart->moveBefore(C->getIterator());
-    MSSAU->moveBefore(MSSA->getMemoryAccess(SkippedLifetimeStart),
+  if (Plan.SkippedLifetimeStart) {
+    Plan.SkippedLifetimeStart->moveBefore(C->getIterator());
+    MSSAU->moveBefore(MSSA->getMemoryAccess(Plan.SkippedLifetimeStart),
                       MSSA->getMemoryAccess(C));
   }
 
@@ -1177,7 +1199,6 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
     combineAAMetadata(C, cpyStore);
 
   ++NumCallSlot;
-  return true;
 }
 
 /// We've found that the (upward scanning) memory dependence of memcpy 'M' is
