@@ -22,6 +22,7 @@
 namespace llvm {
 
 class AAResults;
+class AllocaInst;
 class BatchAAResults;
 class AssumptionCache;
 class CallBase;
@@ -35,6 +36,7 @@ class MemCpyInst;
 class MemMoveInst;
 class MemorySSA;
 class MemorySSAUpdater;
+class MemoryUseOrDef;
 class MemSetInst;
 class MemSetPatternInst;
 class OptimizationRemarkEmitter;
@@ -111,6 +113,11 @@ private:
                                   BatchAAResults &BAA);
   bool processByValArgument(CallBase &CB, unsigned ArgNo);
   bool processImmutArgument(CallBase &CB, unsigned ArgNo);
+  bool checkImmutArgument(CallBase &CB, unsigned ArgNo, MemCpyInst *&MDep);
+  bool checkImmutArgumentCopy(CallBase &CB, Value *ImmutArg, AllocaInst *AI,
+                              const std::optional<TypeSize> &AllocaSize,
+                              MemCpyInst *MDep, MemoryUseOrDef *CallAccess,
+                              BatchAAResults &BAA);
   Instruction *tryMergingIntoMemset(Instruction *I, Value *StartPtr,
                                     Value *ByteOrPattern);
   bool moveUp(StoreInst *SI, Instruction *P, const LoadInst *LI);

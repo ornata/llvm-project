@@ -2628,6 +2628,26 @@ bool MemCpyOptPass::processByValArgument(CallBase &CB, unsigned ArgNo) {
 /// 4. The memcpy src is not modified during the call. (ModRef check shows no
 /// Mod.)
 bool MemCpyOptPass::processImmutArgument(CallBase &CB, unsigned ArgNo) {
+  MemCpyInst *MDep;
+  if (!checkImmutArgument(CB, ArgNo, MDep))
+    return false;
+
+  LLVM_DEBUG(dbgs() << "MemCpyOptPass: Forwarding memcpy to Immut src:\n"
+                    << "  " << *MDep << "\n"
+                    << "  " << CB << "\n");
+
+  // Otherwise we're good!  Update the immut argument.
+  combineAAMetadata(&CB, MDep);
+  CB.setArgOperand(ArgNo, MDep->getSource());
+  ++NumMemCpyInstr;
+  return true;
+}
+
+/// Given the call \p CB and one of its pointer arguments \p ArgNo, \returns
+/// true if the argument is an alloca that the memcpy \p MDep fills, and the
+/// call can read the source of \p MDep instead.
+bool MemCpyOptPass::checkImmutArgument(CallBase &CB, unsigned ArgNo,
+                                       MemCpyInst *&MDep) {
   if (CB.isInAllocaArgument(ArgNo))
     return false;
 
@@ -2665,7 +2685,7 @@ bool MemCpyOptPass::processImmutArgument(CallBase &CB, unsigned ArgNo) {
   if (!CallAccess)
     return false;
 
-  MemCpyInst *MDep = nullptr;
+  MDep = nullptr;
   MemoryAccess *Clobber = MSSA->getWalker()->getClobberingMemoryAccess(
       CallAccess->getDefiningAccess(), Loc, BAA);
   if (auto *MD = dyn_cast<MemoryDef>(Clobber))
@@ -2676,6 +2696,18 @@ bool MemCpyOptPass::processImmutArgument(CallBase &CB, unsigned ArgNo) {
   if (!MDep || MDep->isVolatile() || AI != MDep->getDest())
     return false;
 
+  return checkImmutArgumentCopy(CB, ImmutArg, AI, AllocaSize, MDep, CallAccess,
+                                BAA);
+}
+
+/// Given the call \p CB, its immutable argument \p ImmutArg, the alloca \p AI
+/// of size \p AllocaSize that it points to, and the memcpy \p MDep that fills
+/// \p AI, which \p CallAccess clobbers, \returns true if the call can read the
+/// source of \p MDep instead.
+bool MemCpyOptPass::checkImmutArgumentCopy(
+    CallBase &CB, Value *ImmutArg, AllocaInst *AI,
+    const std::optional<TypeSize> &AllocaSize, MemCpyInst *MDep,
+    MemoryUseOrDef *CallAccess, BatchAAResults &BAA) {
   // The type of the memcpy source must match the immut argument
   if (MDep->getSource()->getType() != ImmutArg->getType())
     return false;
@@ -2688,6 +2720,7 @@ bool MemCpyOptPass::processImmutArgument(CallBase &CB, unsigned ArgNo) {
   // 2-2. the memcpy source align must be larger than or equal the alloca's
   // align. If not so, we check to see if we can force the source of the memcpy
   // to the alignment we need. If we fail, we bail out.
+  const DataLayout &DL = CB.getDataLayout();
   Align MemDepAlign = MDep->getSourceAlign().valueOrOne();
   Align AllocaAlign = AI->getAlign();
   if (MemDepAlign < AllocaAlign &&
@@ -2709,14 +2742,6 @@ bool MemCpyOptPass::processImmutArgument(CallBase &CB, unsigned ArgNo) {
   if (isModSet(BAA.getModRefInfo(&CB, MemoryLocation::getForSource(MDep))))
     return false;
 
-  LLVM_DEBUG(dbgs() << "MemCpyOptPass: Forwarding memcpy to Immut src:\n"
-                    << "  " << *MDep << "\n"
-                    << "  " << CB << "\n");
-
-  // Otherwise we're good!  Update the immut argument.
-  combineAAMetadata(&CB, MDep);
-  CB.setArgOperand(ArgNo, MDep->getSource());
-  ++NumMemCpyInstr;
   return true;
 }
 
