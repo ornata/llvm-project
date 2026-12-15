@@ -900,6 +900,36 @@ struct DSEState {
   const DataLayout &DL;
   const CycleInfo &CI;
 
+  /// The most blocks that getDomMemoryDef visits when it checks that every
+  /// path from a write to an exit is overwritten. It is
+  /// Opts.dse_memoryssa_path_check_limit unless a walk is replayed.
+  unsigned PathCheckLimit;
+
+  /// Why a walk of getDomMemoryDef stopped without a write to remove.
+  enum class StopKind {
+    /// For any other reason.
+    Other,
+    /// A call that may read the write.
+    Read,
+    /// A call that may throw, which would show the write to the caller.
+    Throw,
+    /// The scan limit, after the walk found a write nothing yet reads.
+    ScanLimit,
+    /// The path check limit, after the walk found a write nothing yet reads.
+    PathLimit
+  };
+
+  /// What stopped the last walk of getDomMemoryDef.
+  struct Stop {
+    StopKind Kind = StopKind::Other;
+    /// The call that stopped the walk, for StopKind::Read and
+    /// StopKind::Throw.
+    Instruction *Call = nullptr;
+    /// The write the walk found, for StopKind::ScanLimit and
+    /// StopKind::PathLimit.
+    MemoryAccess *Write = nullptr;
+  } LastStop;
+
   // All MemoryDefs that potentially could kill other MemDefs.
   SmallVector<MemoryDef *, 64> MemDefs;
   // Any that should be skipped as they are already deleted
@@ -1000,6 +1030,21 @@ struct DSEState {
 
   // Returns true if \p Use may read from \p DefLoc.
   bool isReadClobber(const MemoryLocation &DefLoc, Instruction *UseInst);
+
+  /// Like isReadClobber, and if it returns true, records \p UseInst in
+  /// LastStop as the cause of a walk stopping.
+  bool isWalkReadClobber(const MemoryLocation &DefLoc, Instruction *UseInst);
+
+  /// Returns true if \p I may throw and \p KillingUndObj is visible to the
+  /// caller when it does. If so, records \p I in LastStop as the cause of a
+  /// walk stopping.
+  bool isUnwindBarrier(Instruction *I, const Value *KillingUndObj);
+
+  /// Records \p Kind in LastStop as the cause of a walk stopping, with
+  /// \p Write as the write it found, if any.
+  /// \returns std::nullopt, so a walk that stops can return this call.
+  std::optional<MemoryAccess *> stopWalk(StopKind Kind,
+                                         MemoryAccess *Write = nullptr);
 
   /// Returns true if a dependency between \p Current and \p KillingDef is
   /// guaranteed to be loop invariant for the loops that they are in. Either
@@ -1117,7 +1162,8 @@ DSEState::DSEState(const ScalarOptions &Opts, Function &F, AliasAnalysis &AA,
                    MemorySSA &MSSA, DominatorTree &DT, PostDominatorTree &PDT,
                    const TargetLibraryInfo &TLI, const CycleInfo &CI)
     : Opts(Opts), F(F), AA(AA), EA(DT, nullptr, &CI), BatchAA(AA, &EA),
-      MSSA(MSSA), DT(DT), PDT(PDT), TLI(TLI), DL(F.getDataLayout()), CI(CI) {
+      MSSA(MSSA), DT(DT), PDT(PDT), TLI(TLI), DL(F.getDataLayout()), CI(CI),
+      PathCheckLimit(Opts.dse_memoryssa_path_check_limit) {
   // Collect blocks with throwing instructions not modeled in MemorySSA and
   // alloc-like objects.
   unsigned PO = 0;
@@ -1558,6 +1604,30 @@ bool DSEState::isReadClobber(const MemoryLocation &DefLoc,
   return isRefSet(BatchAA.getModRefInfo(UseInst, DefLoc));
 }
 
+bool DSEState::isWalkReadClobber(const MemoryLocation &DefLoc,
+                                 Instruction *UseInst) {
+  if (!isReadClobber(DefLoc, UseInst))
+    return false;
+  LastStop.Kind = StopKind::Read;
+  LastStop.Call = UseInst;
+  return true;
+}
+
+bool DSEState::isUnwindBarrier(Instruction *I, const Value *KillingUndObj) {
+  if (!I->mayThrow() || isInvisibleToCallerOnUnwind(KillingUndObj))
+    return false;
+  LastStop.Kind = StopKind::Throw;
+  LastStop.Call = I;
+  return true;
+}
+
+std::optional<MemoryAccess *> DSEState::stopWalk(StopKind Kind,
+                                                 MemoryAccess *Write) {
+  LastStop.Kind = Kind;
+  LastStop.Write = Write;
+  return std::nullopt;
+}
+
 bool DSEState::isGuaranteedLoopIndependent(const Instruction *Current,
                                            const Instruction *KillingDef,
                                            const MemoryLocation &CurrentLoc) {
@@ -1591,6 +1661,7 @@ std::optional<MemoryAccess *> DSEState::getDomMemoryDef(
     const MemoryLocation &KillingLoc, const Value *KillingUndObj,
     unsigned &ScanLimit, unsigned &WalkerStepLimit, bool IsMemTerm,
     unsigned &PartialLimit, bool IsInitializesAttrMemLoc) {
+  LastStop = Stop();
   if (ScanLimit == 0 || WalkerStepLimit == 0) {
     LLVM_DEBUG(dbgs() << "\n    ...  hit scan limit\n");
     return std::nullopt;
@@ -1675,14 +1746,15 @@ std::optional<MemoryAccess *> DSEState::getDomMemoryDef(
     // clobber, bail out, as the path is not profitable. We skip this check
     // for intrinsic calls, because the code knows how to handle memcpy
     // intrinsics.
-    if (!isa<IntrinsicInst>(CurrentI) && isReadClobber(KillingLoc, CurrentI))
+    if (!isa<IntrinsicInst>(CurrentI) &&
+        isWalkReadClobber(KillingLoc, CurrentI))
       return std::nullopt;
 
     // Quick check if there are direct uses that are read-clobbers.
     if (any_of(Current->uses(), [this, &KillingLoc, StartAccess](Use &U) {
           if (auto *UseOrDef = dyn_cast<MemoryUseOrDef>(U.getUser()))
             return !MSSA.dominates(StartAccess, UseOrDef) &&
-                   isReadClobber(KillingLoc, UseOrDef->getMemoryInst());
+                   isWalkReadClobber(KillingLoc, UseOrDef->getMemoryInst());
           return false;
         })) {
       LLVM_DEBUG(dbgs() << "   ...  found a read clobber\n");
@@ -1778,7 +1850,7 @@ std::optional<MemoryAccess *> DSEState::getDomMemoryDef(
     // Bail out if the number of accesses to check exceeds the scan limit.
     if (ScanLimit < (WorkList.size() - I)) {
       LLVM_DEBUG(dbgs() << "\n    ...  hit scan limit\n");
-      return std::nullopt;
+      return stopWalk(StopKind::ScanLimit, MaybeDeadAccess);
     }
     --ScanLimit;
     NumDomMemDefChecks++;
@@ -1820,7 +1892,7 @@ std::optional<MemoryAccess *> DSEState::getDomMemoryDef(
       continue;
     }
 
-    if (UseInst->mayThrow() && !isInvisibleToCallerOnUnwind(KillingUndObj)) {
+    if (isUnwindBarrier(UseInst, KillingUndObj)) {
       LLVM_DEBUG(dbgs() << "  ... found throwing instruction\n");
       return std::nullopt;
     }
@@ -1836,7 +1908,7 @@ std::optional<MemoryAccess *> DSEState::getDomMemoryDef(
         IsKillingDefFromInitAttr = true;
     }
 
-    if (isReadClobber(MaybeDeadLoc, UseInst) && !IsKillingDefFromInitAttr) {
+    if (isWalkReadClobber(MaybeDeadLoc, UseInst) && !IsKillingDefFromInitAttr) {
       LLVM_DEBUG(dbgs() << "    ... found read clobber\n");
       return std::nullopt;
     }
@@ -1957,8 +2029,8 @@ std::optional<MemoryAccess *> DSEState::getDomMemoryDef(
 
       WorkList.insert_range(predecessors(Current));
 
-      if (WorkList.size() >= Opts.dse_memoryssa_path_check_limit)
-        return std::nullopt;
+      if (WorkList.size() >= PathCheckLimit)
+        return stopWalk(StopKind::PathLimit, MaybeDeadAccess);
     }
     NumCFGSuccess++;
   }
@@ -2046,7 +2118,7 @@ bool DSEState::mayThrowBetween(Instruction *KillingI, Instruction *DeadI,
 bool DSEState::isDSEBarrier(const Value *KillingUndObj, Instruction *DeadI) {
   // If DeadI may throw it acts as a barrier, unless we are to an
   // alloca/alloca like object that does not escape.
-  if (DeadI->mayThrow() && !isInvisibleToCallerOnUnwind(KillingUndObj))
+  if (isUnwindBarrier(DeadI, KillingUndObj))
     return true;
 
   // If DeadI is an atomic load/store stronger than monotonic, do not try to
