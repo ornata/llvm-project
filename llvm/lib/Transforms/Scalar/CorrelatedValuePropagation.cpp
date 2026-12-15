@@ -117,12 +117,16 @@ class CVPImpl {
   const SimplifyQuery SQ;
   /// Receives the pass's remarks; with none, no remark is built.
   OptimizationRemarkEmitter *ORE;
+  /// Whether to report a run-time check that is kept.
+  bool ReportKeptChecks;
   std::optional<ConstantRange> RetRange;
 
 public:
   CVPImpl(Function &F, LazyValueInfo *LVI, DominatorTree *DT,
-          const SimplifyQuery &SQ, OptimizationRemarkEmitter *ORE)
-      : F(F), LVI(LVI), DT(DT), SQ(SQ), ORE(ORE) {}
+          const SimplifyQuery &SQ, OptimizationRemarkEmitter *ORE,
+          bool ReportKeptChecks)
+      : F(F), LVI(LVI), DT(DT), SQ(SQ), ORE(ORE),
+        ReportKeptChecks(ReportKeptChecks) {}
 
   bool run();
 
@@ -808,7 +812,8 @@ static bool remarkCheckNotRemoved(OptimizationRemarkEmitter *ORE,
 /// \returns false, so a transform that gives up can return this call.
 bool CVPImpl::remarkCheckKept(CmpInst *Cmp) {
   auto *ICmp = dyn_cast<ICmpInst>(Cmp);
-  if (!ORE || !ICmp || !ICmp->getOperand(0)->getType()->isIntegerTy())
+  if (!ORE || !ReportKeptChecks || !ICmp ||
+      !ICmp->getOperand(0)->getType()->isIntegerTy())
     return false;
   std::optional<bool> PassingResult = getResultAvoidingNoReturn(ICmp);
   if (!PassingResult)
@@ -2111,7 +2116,8 @@ CorrelatedValuePropagationPass::run(Function &F, FunctionAnalysisManager &AM) {
           ? &AM.getResult<OptimizationRemarkEmitterAnalysis>(F)
           : nullptr;
 
-  CVPImpl Impl(F, LVI, DT, {F.getDataLayout(), TLI, DT, AC}, ORE);
+  CVPImpl Impl(F, LVI, DT, {F.getDataLayout(), TLI, DT, AC}, ORE,
+               ReportKeptChecks);
   bool Changed = Impl.run();
 
   PreservedAnalyses PA;
@@ -2134,4 +2140,12 @@ CorrelatedValuePropagationPass::run(Function &F, FunctionAnalysisManager &AM) {
   // of this analysis, so we forcefully discard it early.
   PA.abandon<LazyValueAnalysis>();
   return PA;
+}
+
+void CorrelatedValuePropagationPass::printPipeline(
+    raw_ostream &OS, function_ref<StringRef(StringRef)> MapClassName2PassName) {
+  static_cast<PassInfoMixin<CorrelatedValuePropagationPass> *>(this)
+      ->printPipeline(OS, MapClassName2PassName);
+  if (!ReportKeptChecks)
+    OS << "<no-check-remarks>";
 }

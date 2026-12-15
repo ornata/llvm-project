@@ -17,7 +17,20 @@ class Function;
 
 struct CorrelatedValuePropagationPass
     : OptionalPassInfoMixin<CorrelatedValuePropagationPass> {
+  /// Set \p ReportKeptChecks to false for a run that ConstraintElimination
+  /// follows: it removes checks that this run cannot, so a missed-remark
+  /// about one of them would be wrong about the final code.
+  explicit CorrelatedValuePropagationPass(bool ReportKeptChecks = true)
+      : ReportKeptChecks(ReportKeptChecks) {}
+
   LLVM_ABI PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+  LLVM_ABI void
+  printPipeline(raw_ostream &OS,
+                function_ref<StringRef(StringRef)> MapClassName2PassName);
+
+private:
+  /// Whether to report each run-time check this run does not remove.
+  bool ReportKeptChecks;
 };
 
 } // end namespace llvm

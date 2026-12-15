@@ -833,6 +833,12 @@ Expected<bool> PassBuilder::parseSinglePassOption(StringRef Params,
   return Result;
 }
 
+static Expected<bool>
+parseCorrelatedValuePropagationPassOptions(StringRef Params) {
+  return PassBuilder::parseSinglePassOption(Params, "no-check-remarks",
+                                            "CorrelatedValuePropagation");
+}
+
 namespace {
 
 /// Parser of parameters for HardwareLoops  pass.

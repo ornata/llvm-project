@@ -4,6 +4,17 @@
 ; RUN: opt -passes=correlated-propagation -S %s | FileCheck %s --check-prefix=IR
 ; RUN: opt -passes=correlated-propagation -pass-remarks-missed=correlated-value-propagation -S %s 2>/dev/null | FileCheck %s --check-prefix=IR
 
+; RUN: opt -passes='correlated-propagation<no-check-remarks>' -pass-remarks-missed=correlated-value-propagation -disable-output %s 2>&1 | count 0
+; RUN: opt -passes='correlated-propagation<no-check-remarks>' -print-pipeline-passes -disable-output %s | FileCheck %s --check-prefix=PIPE
+; RUN: opt -passes='default<O2>' -print-pipeline-passes -disable-output %s | FileCheck %s --check-prefix=O2
+
+; PIPE: correlated-propagation<no-check-remarks>
+; The first run in the pipeline leaves checks for ConstraintElimination, which
+; follows it; the second reports them.
+; O2: correlated-propagation<no-check-remarks>
+; O2: constraint-elimination
+; O2: correlated-propagation,
+
 ; REMARK: remark: num.rs:489:25: run-time check not removed: index 'i' is between 1 and 43; passes if it is at most 42
 ; REMARK: remark: <unknown>:0:0: run-time check not removed: length is between 10 and 199; passes if it is at least 100
 ; REMARK: remark: <unknown>:0:0: run-time check not removed: divisor is between 0 and 999; passes if it is not 0

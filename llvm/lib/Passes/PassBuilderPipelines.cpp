@@ -539,7 +539,8 @@ PassBuilder::buildFunctionSimplificationPipeline(OptimizationLevel Level,
 
   // Optimize based on known information about branches, and cleanup afterward.
   FPM.addPass(JumpThreadingPass());
-  FPM.addPass(CorrelatedValuePropagationPass());
+  // ConstraintElimination removes checks that this run cannot.
+  FPM.addPass(CorrelatedValuePropagationPass(/*ReportKeptChecks=*/false));
 
   // Jump table to switch conversion.
   if (Opts.enable_jump_table_to_switch)
