@@ -641,9 +641,48 @@ static void remarkDuplicationCost(OptimizationRemarkEmitter &ORE, Duplication D,
   });
 }
 
-/// Given \p D, a duplication refused at \p Anchor that would take \p Needs,
-/// emits a missed remark if the only reason it was refused is its cost over
+/// Given \p D, a duplication refused at \p Anchor, emits a missed remark that
+/// a block it would copy has \p NumPHIs PHI nodes, more than the limit in
 /// \p Limits.
+static void remarkTooManyPHIs(OptimizationRemarkEmitter &ORE, Duplication D,
+                              const Instruction *Anchor, unsigned NumPHIs,
+                              const DuplicationLimits &Limits) {
+  ORE.emit([&] {
+    return OptimizationRemarkMissed(DEBUG_TYPE, "TooManyPHIs", Anchor)
+           << describeDuplication(D)
+           << ": block to copy merges too many values (NumPHIs="
+           << ore::NV("NumPHIs", NumPHIs)
+           << ", Threshold=" << ore::NV("Threshold", Limits.PHIThreshold)
+           << "); -jump-threading-phi-threshold=" << ore::NV("Needed", NumPHIs)
+           << " would allow it";
+  });
+}
+
+/// Given \p D, a duplication refused at \p Anchor because \p Blocker cannot be
+/// duplicated, emits a missed remark naming the attribute that forbids it, if
+/// \p Blocker is a direct call to a function that is not an intrinsic.
+static void remarkNotDuplicable(OptimizationRemarkEmitter &ORE, Duplication D,
+                                const Instruction *Anchor,
+                                const Instruction *Blocker) {
+  const auto *CI = dyn_cast<CallInst>(Blocker);
+  const Function *Callee = CI ? CI->getCalledFunction() : nullptr;
+  // A token, an indirect call or an intrinsic has no attribute in the source.
+  if (!Callee || Callee->isIntrinsic())
+    return;
+  StringRef Attribute = CI->cannotDuplicate() ? "noduplicate" : "convergent";
+  ORE.emit([&] {
+    return OptimizationRemarkMissed(DEBUG_TYPE, "CallNotDuplicable", Anchor)
+           << describeDuplication(D) << ": would copy call to '"
+           << ore::NV("Callee", Callee) << "' marked "
+           << ore::NV("Attribute", Attribute) << ore::setExtraArgs()
+           << "; copying the " << ore::NV("Inst", CI);
+  });
+}
+
+/// Given \p D, a duplication refused at \p Anchor that would take \p Needs,
+/// emits a missed remark for the reason it was refused, if it has one reason:
+/// the cost or the PHI nodes over \p Limits, or one call that cannot be
+/// duplicated.
 static void remarkMissedDuplication(OptimizationRemarkEmitter &ORE,
                                     Duplication D, const Instruction *Anchor,
                                     const DuplicationNeeds &Needs,
@@ -653,8 +692,13 @@ static void remarkMissedDuplication(OptimizationRemarkEmitter &ORE,
   size_t NumReasons = OverCost + OverPHIs + Needs.Blockers.size();
   assert(NumReasons && "a refused duplication has no reason");
   // Each reason has its own fix; with more than one, no fix is enough alone.
-  if (NumReasons == 1 && OverCost)
-    remarkDuplicationCost(ORE, D, Anchor, Needs.Cost, Limits);
+  if (NumReasons != 1)
+    return;
+  if (OverCost)
+    return remarkDuplicationCost(ORE, D, Anchor, Needs.Cost, Limits);
+  if (OverPHIs)
+    return remarkTooManyPHIs(ORE, D, Anchor, Needs.MaxPHIs, Limits);
+  remarkNotDuplicable(ORE, D, Anchor, Needs.Blockers.front());
 }
 
 bool JumpThreadingPass::noteMissedDuplication(Duplication D,
