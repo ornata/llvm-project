@@ -427,6 +427,15 @@ static InstructionCost computeSpeculationCost(const User *I,
   return TTI.getInstructionCost(I, TargetTransformInfo::TCK_SizeAndLatency);
 }
 
+namespace {
+/// Why dominatesMergePoint rejected a value, and the instruction it stopped at.
+struct MergePointRejection {
+  enum class Reason { DepthLimit, InMergeBlock, NotSpeculatable, OverBudget };
+  Reason Why = Reason::DepthLimit;
+  const Instruction *Inst = nullptr;
+};
+} // namespace
+
 /// If we have a merge point of an "if condition" as accepted above,
 /// return true if the specified value dominates the block.  We don't handle
 /// the true generality of domination here, just a special case which works
@@ -444,17 +453,26 @@ static InstructionCost computeSpeculationCost(const User *I,
 /// After this function returns, Cost is increased by the cost of
 /// V plus its non-dominating operands.  If that cost is greater than
 /// Budget, false is returned and Cost is undefined.
-static bool dominatesMergePoint(
-    Value *V, BasicBlock *BB, Instruction *InsertPt,
-    SmallPtrSetImpl<Instruction *> &AggressiveInsts, InstructionCost &Cost,
-    InstructionCost Budget, const TargetTransformInfo &TTI, AssumptionCache *AC,
-    SmallPtrSetImpl<Instruction *> &ZeroCostInstructions, unsigned Depth = 0) {
+///
+/// If false is returned, Rejection holds the reason and the instruction.
+static bool
+dominatesMergePoint(Value *V, BasicBlock *BB, Instruction *InsertPt,
+                    SmallPtrSetImpl<Instruction *> &AggressiveInsts,
+                    InstructionCost &Cost, InstructionCost Budget,
+                    const TargetTransformInfo &TTI, AssumptionCache *AC,
+                    SmallPtrSetImpl<Instruction *> &ZeroCostInstructions,
+                    MergePointRejection &Rejection, unsigned Depth = 0) {
+  auto Reject = [&](MergePointRejection::Reason Why, const Instruction *I) {
+    Rejection = {Why, I};
+    return false;
+  };
   // It is possible to hit a zero-cost cycle (phi/gep instructions for example),
   // so limit the recursion depth.
   // TODO: While this recursion limit does prevent pathological behavior, it
   // would be better to track visited instructions to avoid cycles.
   if (Depth == MaxSpeculationDepth)
-    return false;
+    return Reject(MergePointRejection::Reason::DepthLimit,
+                  dyn_cast<Instruction>(V));
 
   Instruction *I = dyn_cast<Instruction>(V);
   if (!I) {
@@ -467,7 +485,7 @@ static bool dominatesMergePoint(
   // We don't want to allow weird loops that might have the "if condition" in
   // the bottom of this block.
   if (PBB == BB)
-    return false;
+    return Reject(MergePointRejection::Reason::InMergeBlock, I);
 
   // If this instruction is defined in a block that contains an unconditional
   // branch to BB, then it must be in the 'conditional' part of the "if
@@ -484,7 +502,7 @@ static bool dominatesMergePoint(
   // see if it's a cheap instruction to unconditionally compute, and if it
   // only uses stuff defined outside of the condition.  If so, hoist it out.
   if (!isSafeToSpeculativelyExecute(I, InsertPt, AC))
-    return false;
+    return Reject(MergePointRejection::Reason::NotSpeculatable, I);
 
   // Overflow arithmetic instruction plus extract value are usually generated
   // when a division is being replaced. But, in this case, the zero check may
@@ -507,13 +525,14 @@ static bool dominatesMergePoint(
   if (Cost > Budget &&
       (!SpeculateOneExpensiveInst || !AggressiveInsts.empty() || Depth > 0 ||
        !Cost.isValid()))
-    return false;
+    return Reject(MergePointRejection::Reason::OverBudget, I);
 
   // Okay, we can only really hoist these out if their operands do
   // not take us over the cost threshold.
   for (Use &Op : I->operands())
     if (!dominatesMergePoint(Op, BB, InsertPt, AggressiveInsts, Cost, Budget,
-                             TTI, AC, ZeroCostInstructions, Depth + 1))
+                             TTI, AC, ZeroCostInstructions, Rejection,
+                             Depth + 1))
       return false;
   // Okay, it's safe to do this!  Remember this instruction.
   AggressiveInsts.insert(I);
@@ -3880,6 +3899,7 @@ static bool foldTwoEntryPHINode(PHINode *PN, const TargetTransformInfo &TTI,
   // that need to be moved to the dominating block.
   SmallPtrSet<Instruction *, 4> AggressiveInsts;
   SmallPtrSet<Instruction *, 2> ZeroCostInstructions;
+  MergePointRejection Rejection;
   InstructionCost Cost = 0;
   InstructionCost Budget =
       TwoEntryPHINodeFoldingThreshold * TargetTransformInfo::TCC_Basic;
@@ -3898,10 +3918,10 @@ static bool foldTwoEntryPHINode(PHINode *PN, const TargetTransformInfo &TTI,
 
     if (!dominatesMergePoint(PN->getIncomingValue(0), BB, DomBI,
                              AggressiveInsts, Cost, Budget, TTI, AC,
-                             ZeroCostInstructions) ||
+                             ZeroCostInstructions, Rejection) ||
         !dominatesMergePoint(PN->getIncomingValue(1), BB, DomBI,
                              AggressiveInsts, Cost, Budget, TTI, AC,
-                             ZeroCostInstructions))
+                             ZeroCostInstructions, Rejection))
       return Changed;
   }
 
