@@ -59,6 +59,7 @@ public:
 
 private:
   struct CallSlotPlan;
+  struct CallSlotQuery;
 
   /// Whether a call can write its result into the destination of a copy, and
   /// if not, the first check that failed.
@@ -90,11 +91,8 @@ private:
   bool processMemSetPattern(MemSetPatternInst *MSP, BasicBlock::iterator &BBI);
   bool processMemCpy(MemCpyInst *M, BasicBlock::iterator &BBI);
   bool processMemMove(MemMoveInst *M, BasicBlock::iterator &BBI);
-  CallSlotResult performCallSlotOptzn(Instruction *cpyLoad,
-                                      Instruction *cpyStore, Value *cpyDst,
-                                      Value *cpySrc, TypeSize cpyLen,
-                                      Align cpyAlign, BatchAAResults &BAA,
-                                      std::function<CallInst *()> GetC);
+  CallSlotResult performCallSlotOptzn(const CallSlotQuery &Query,
+                                      BatchAAResults &BAA);
   void rewriteCallSlot(const CallSlotPlan &Plan, Instruction *cpyLoad,
                        Instruction *cpyStore, Value *cpyDest, Value *cpySrc);
   bool processMemCpyMemCpyDependence(MemCpyInst *M, MemCpyInst *MDep,

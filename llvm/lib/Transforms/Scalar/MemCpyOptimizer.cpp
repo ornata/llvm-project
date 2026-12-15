@@ -694,6 +694,29 @@ bool MemCpyOptPass::moveUp(StoreInst *SI, Instruction *P, const LoadInst *LI) {
   return true;
 }
 
+/// A copy that a call slot optimization could remove: \c Load reads the
+/// source and \c Store writes the destination, and \c GetC returns the call
+/// that writes the source.
+struct MemCpyOptPass::CallSlotQuery {
+  Instruction *Load;
+  Instruction *Store;
+  Value *Dest;
+  Value *Src;
+  TypeSize Size;
+  Align DestAlign;
+  std::function<CallInst *()> GetC;
+};
+
+/// The call that writes the source of a copy, and what moving the destination
+/// of the copy into the call takes.
+struct MemCpyOptPass::CallSlotPlan {
+  CallInst *C;
+  AllocaInst *SrcAlloca;
+  Instruction *SkippedLifetimeStart;
+  bool IsDestSufficientlyAligned;
+  bool NeedMoveGEP;
+};
+
 bool MemCpyOptPass::processStoreOfLoad(StoreInst *SI, LoadInst *LI,
                                        const DataLayout &DL,
                                        BasicBlock::iterator &BBI) {
@@ -778,10 +801,11 @@ bool MemCpyOptPass::processStoreOfLoad(StoreInst *SI, LoadInst *LI,
   };
 
   CallSlotResult CallSlot = performCallSlotOptzn(
-      LI, SI, SI->getPointerOperand()->stripPointerCasts(),
-      LI->getPointerOperand()->stripPointerCasts(),
-      DL.getTypeStoreSize(SI->getOperand(0)->getType()),
-      std::min(SI->getAlign(), LI->getAlign()), BAA, GetCall);
+      {LI, SI, SI->getPointerOperand()->stripPointerCasts(),
+       LI->getPointerOperand()->stripPointerCasts(),
+       DL.getTypeStoreSize(SI->getOperand(0)->getType()),
+       std::min(SI->getAlign(), LI->getAlign()), GetCall},
+      BAA);
   if (CallSlot == CallSlotResult::Applicable) {
     eraseInstruction(SI);
     eraseInstruction(LI);
@@ -909,23 +933,18 @@ bool MemCpyOptPass::processMemSetPattern(MemSetPatternInst *MSP,
   return false;
 }
 
-/// The call that writes the source of a copy, and what moving the destination
-/// of the copy into the call takes.
-struct MemCpyOptPass::CallSlotPlan {
-  CallInst *C;
-  AllocaInst *SrcAlloca;
-  Instruction *SkippedLifetimeStart;
-  bool IsDestSufficientlyAligned;
-  bool NeedMoveGEP;
-};
-
 /// Takes a memcpy and a call that it depends on,
 /// and checks for the possibility of a call slot optimization by having
 /// the call write its result directly into the destination of the memcpy.
-MemCpyOptPass::CallSlotResult MemCpyOptPass::performCallSlotOptzn(
-    Instruction *cpyLoad, Instruction *cpyStore, Value *cpyDest, Value *cpySrc,
-    TypeSize cpySize, Align cpyDestAlign, BatchAAResults &BAA,
-    std::function<CallInst *()> GetC) {
+MemCpyOptPass::CallSlotResult
+MemCpyOptPass::performCallSlotOptzn(const CallSlotQuery &Query,
+                                    BatchAAResults &BAA) {
+  Instruction *cpyLoad = Query.Load;
+  Instruction *cpyStore = Query.Store;
+  Value *cpyDest = Query.Dest;
+  Value *cpySrc = Query.Src;
+  TypeSize cpySize = Query.Size;
+  Align cpyDestAlign = Query.DestAlign;
   // The general transformation to keep in mind is
   //
   //   call @func(..., src, ...)
@@ -959,7 +978,7 @@ MemCpyOptPass::CallSlotResult MemCpyOptPass::performCallSlotOptzn(
   if (cpySize < srcSize)
     return CallSlotResult::NotApplicable;
 
-  CallInst *C = GetC();
+  CallInst *C = Query.GetC();
   if (!C)
     return CallSlotResult::NotApplicable;
 
@@ -1999,11 +2018,12 @@ bool MemCpyOptPass::processMemCpy(MemCpyInst *M, BasicBlock::iterator &BBI) {
     if (Instruction *MI = MD->getMemoryInst()) {
       if (auto *CopySize = dyn_cast<ConstantInt>(M->getLength())) {
         if (auto *C = dyn_cast<CallInst>(MI)) {
-          CallSlotResult CallSlot =
-              performCallSlotOptzn(M, M, M->getDest(), M->getSource(),
-                                   TypeSize::getFixed(CopySize->getZExtValue()),
-                                   M->getDestAlign().valueOrOne(), BAA,
-                                   [C]() -> CallInst * { return C; });
+          CallSlotResult CallSlot = performCallSlotOptzn(
+              {M, M, M->getDest(), M->getSource(),
+               TypeSize::getFixed(CopySize->getZExtValue()),
+               M->getDestAlign().valueOrOne(),
+               [C]() -> CallInst * { return C; }},
+              BAA);
           if (CallSlot == CallSlotResult::Applicable) {
             LLVM_DEBUG(dbgs() << "Performed call slot optimization:\n"
                               << "    call: " << *C << "\n"
