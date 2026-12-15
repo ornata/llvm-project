@@ -475,6 +475,13 @@ public:
                              unsigned NumIn, unsigned NumOut,
                              SmallVectorImpl<StackEntry> &DFSInStack);
 
+  /// Adds \p R, a constraint over the variables of its system followed by \p
+  /// NewVariables, to that system, and pushes entries for its rows to \p
+  /// DFSInStack.
+  void addConstraint(const ConstraintTy &R, ArrayRef<Value *> NewVariables,
+                     unsigned NumIn, unsigned NumOut,
+                     SmallVectorImpl<StackEntry> &DFSInStack);
+
 private:
   /// Adds facts into constraint system. \p ForceSignedSystem can be set when
   /// the \p Pred is eq/ne, and signed constraint system is used when it's
@@ -2629,6 +2636,14 @@ void ConstraintInfo::addFactImpl(CmpInst::Predicate Pred, Value *A, Value *B,
   }
   LLVM_DEBUG(dbgs() << "Adding '"; dumpUnpackedICmp(dbgs(), Pred, A, B);
              dbgs() << "'\n");
+  addConstraint(R, NewVariables, NumIn, NumOut, DFSInStack);
+}
+
+void ConstraintInfo::addConstraint(const ConstraintTy &R,
+                                   ArrayRef<Value *> NewVariables,
+                                   unsigned NumIn, unsigned NumOut,
+                                   SmallVectorImpl<StackEntry> &DFSInStack) {
+  auto &CSToUse = getCS(R.IsSigned);
   bool Added = CSToUse.addRow(R.Coefficients, R.NumVars);
   if (!Added)
     return;
@@ -2665,10 +2680,11 @@ void ConstraintInfo::addFactImpl(CmpInst::Predicate Pred, Value *A, Value *B,
 
   if (R.isEq()) {
     // Also add the inverted constraint for equality constraints.
-    for (Entry &E : R.Coefficients)
+    RowTy Inverted = R.Coefficients;
+    for (Entry &E : Inverted)
       if (MulOverflow(E.Coefficient, int64_t(-1), E.Coefficient))
         return;
-    CSToUse.addRow(R.Coefficients, R.NumVars);
+    CSToUse.addRow(Inverted, R.NumVars);
 
     DFSInStack.emplace_back(NumIn, NumOut, R.IsSigned,
                             SmallVector<Value *, 2>());
