@@ -1131,6 +1131,11 @@ struct DSEState {
   /// Reports the writes recorded by noteKeptWrite that are still there.
   void emitKeptWrites();
 
+  /// Reports the write \p WriteI that \p K records, which \p KillerI overwrites
+  /// and \p CB, if there is one, stopped a walk for.
+  void emitKeptWrite(const KeptWrite &K, Instruction *WriteI,
+                     Instruction *KillerI, const CallBase *CB);
+
   /// Returns true if a dependency between \p Current and \p KillingDef is
   /// guaranteed to be loop invariant for the loops that they are in. Either
   /// because they are known to be in the same block, in the same loop level or
@@ -3220,12 +3225,53 @@ static void appendCallReason(OptimizationRemarkMissed &R, bool IsRead,
     << (IsRead ? "may read it" : "may throw or panic");
 }
 
-/// Given \p R, appends why the limit \p Flag, which allows \p Limit, kept a
-/// write: that checking it took more, and the value that would let it through.
-static void appendLimitReason(OptimizationRemarkMissed &R, StringRef Checked,
-                              StringRef Flag, unsigned Limit, unsigned Needed) {
-  R << Checked << " limit reached (Limit=" << ore::NV("Limit", Limit) << "); "
-    << Flag << "=" << ore::NV("Needed", Needed) << " would allow it";
+/// Given \p R, appends why a scan limit, if \p IsScan, or a path check limit
+/// kept a write: that checking it took more than the \p Limit allowed, and the
+/// \p Needed value of the flag that would let it through.
+static void appendLimitReason(OptimizationRemarkMissed &R, bool IsScan,
+                              unsigned Limit, unsigned Needed) {
+  StringRef Flag =
+      IsScan ? "-dse-memoryssa-scanlimit" : "-dse-memoryssa-path-check-limit";
+  R << (IsScan ? "scan" : "path check")
+    << " limit reached (Limit=" << ore::NV("Limit", Limit) << "); " << Flag
+    << "=" << ore::NV("Needed", Needed) << " would allow it";
+}
+
+/// \returns true if a write DSE kept, \p WriteI, can still be reported at its
+/// source line: it, the write \p KillerI that overwrites it and, if \p IsCall,
+/// the call \p CB that stopped the walk are still there, and the call has a
+/// source line.
+static bool isReportable(const Instruction *WriteI, const Instruction *KillerI,
+                         const CallBase *CB, bool IsCall) {
+  return WriteI && KillerI && hasSourceLine(WriteI->getDebugLoc()) &&
+         (!IsCall || (CB && hasSourceLine(CB->getDebugLoc())));
+}
+
+void DSEState::emitKeptWrite(const KeptWrite &K, Instruction *WriteI,
+                             Instruction *KillerI, const CallBase *CB) {
+  const Value *UO = getUnderlyingObject(getLocForWrite(WriteI)->Ptr);
+  ORE->emit([&] {
+    auto R = makeRemark<OptimizationRemarkMissed>(
+        getKeptWriteRemarkName(K.Kind), WriteI);
+    appendKeptWrite(R, getObjectName(UO, WriteI, DT),
+                    !isa<AllocaInst, GlobalVariable>(UO));
+    if (CB)
+      appendCallReason(R, K.Kind == StopKind::Read, CB);
+    else if (K.Kind == StopKind::ScanLimit)
+      appendLimitReason(R, /*IsScan=*/true, Opts.dse_memoryssa_scanlimit,
+                        K.Needed);
+    else
+      appendLimitReason(R, /*IsScan=*/false,
+                        Opts.dse_memoryssa_path_check_limit, K.Needed);
+    appendInlinedFrom(R, WriteI);
+    R << ore::setExtraArgs();
+    if (K.Kind != StopKind::PathLimit)
+      appendLocation(R, "OverwriteLoc", KillerI->getDebugLoc());
+    if (CB)
+      appendLocation(R, "CallLoc", CB->getDebugLoc());
+    appendInlinedLoc(R, WriteI);
+    return R;
+  });
 }
 
 void DSEState::emitKeptWrites() {
@@ -3238,34 +3284,9 @@ void DSEState::emitKeptWrites() {
     auto *KillerI = dyn_cast_or_null<Instruction>(Killer);
     auto *CB = dyn_cast_or_null<CallBase>(Call);
     bool IsCall = K.Kind == StopKind::Read || K.Kind == StopKind::Throw;
-    if (!WriteI || !KillerI ||
-        (IsCall && (!CB || !hasSourceLine(CB->getDebugLoc()))) ||
-        !hasSourceLine(WriteI->getDebugLoc()) ||
-        !Reported.insert(WriteI).second)
-      continue;
-    const Value *UO = getUnderlyingObject(getLocForWrite(WriteI)->Ptr);
-    ORE->emit([&] {
-      auto R = makeRemark<OptimizationRemarkMissed>(
-          getKeptWriteRemarkName(K.Kind), WriteI);
-      appendKeptWrite(R, getObjectName(UO, WriteI, DT),
-                      !isa<AllocaInst, GlobalVariable>(UO));
-      if (IsCall)
-        appendCallReason(R, K.Kind == StopKind::Read, CB);
-      else if (K.Kind == StopKind::ScanLimit)
-        appendLimitReason(R, "scan", "-dse-memoryssa-scanlimit",
-                          Opts.dse_memoryssa_scanlimit, K.Needed);
-      else
-        appendLimitReason(R, "path check", "-dse-memoryssa-path-check-limit",
-                          Opts.dse_memoryssa_path_check_limit, K.Needed);
-      appendInlinedFrom(R, WriteI);
-      R << ore::setExtraArgs();
-      if (K.Kind != StopKind::PathLimit)
-        appendLocation(R, "OverwriteLoc", KillerI->getDebugLoc());
-      if (IsCall)
-        appendLocation(R, "CallLoc", CB->getDebugLoc());
-      appendInlinedLoc(R, WriteI);
-      return R;
-    });
+    if (isReportable(WriteI, KillerI, CB, IsCall) &&
+        Reported.insert(WriteI).second)
+      emitKeptWrite(K, WriteI, KillerI, CB);
   }
 }
 
