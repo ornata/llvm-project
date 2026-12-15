@@ -32,6 +32,7 @@
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryLocation.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
@@ -262,6 +263,15 @@ PreservedAnalyses JumpThreadingPass::run(Function &F,
   return getPreservedAnalysis();
 }
 
+/// Given \p F, \returns its remark emitter from \p FAM if remarks from this
+/// pass are enabled, or null.
+static OptimizationRemarkEmitter *
+getRemarkEmitter(Function &F, FunctionAnalysisManager &FAM) {
+  if (!OptimizationRemarkEmitter::allowExtraAnalysis(F, DEBUG_TYPE))
+    return nullptr;
+  return &FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
+}
+
 bool JumpThreadingPass::runImpl(Function &F_, FunctionAnalysisManager *FAM_,
                                 TargetLibraryInfo *TLI_,
                                 TargetTransformInfo *TTI_, LazyValueInfo *LVI_,
@@ -275,6 +285,7 @@ bool JumpThreadingPass::runImpl(Function &F_, FunctionAnalysisManager *FAM_,
   FAM = FAM_;
   TLI = TLI_;
   TTI = TTI_;
+  ORE = getRemarkEmitter(F_, *FAM);
   LVI = LVI_;
   AA = AA_;
   AC = FAM->getCachedResult<AssumptionAnalysis>(F_);

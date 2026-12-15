@@ -40,6 +40,7 @@ class Instruction;
 class IntrinsicInst;
 class LazyValueInfo;
 class LoadInst;
+class OptimizationRemarkEmitter;
 class PHINode;
 struct ScalarOptions;
 class SelectInst;
@@ -84,6 +85,7 @@ class JumpThreadingPass : public OptionalPassInfoMixin<JumpThreadingPass> {
   FunctionAnalysisManager *FAM = nullptr;
   TargetLibraryInfo *TLI = nullptr;
   TargetTransformInfo *TTI = nullptr;
+  OptimizationRemarkEmitter *ORE = nullptr;
   LazyValueInfo *LVI = nullptr;
   AAResults *AA = nullptr;
   AssumptionCache *AC = nullptr;
