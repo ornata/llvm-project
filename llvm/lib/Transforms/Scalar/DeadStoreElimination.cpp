@@ -3238,7 +3238,8 @@ void DSEState::emitKeptWrites() {
     auto *KillerI = dyn_cast_or_null<Instruction>(Killer);
     auto *CB = dyn_cast_or_null<CallBase>(Call);
     bool IsCall = K.Kind == StopKind::Read || K.Kind == StopKind::Throw;
-    if (!WriteI || !KillerI || (IsCall && !CB) ||
+    if (!WriteI || !KillerI ||
+        (IsCall && (!CB || !hasSourceLine(CB->getDebugLoc()))) ||
         !hasSourceLine(WriteI->getDebugLoc()) ||
         !Reported.insert(WriteI).second)
       continue;

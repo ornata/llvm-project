@@ -53,7 +53,8 @@
 ; Silent: the call is passed the object, a global, a library function or a
 ; function defined here; the call is through a pointer; a load or a copy also
 ; reads the write; the later write covers only part of it; the second write to
-; `x` in local_passed is not overwritten, its variable only goes out of scope.
+; `x` in local_passed is not overwritten, its variable only goes out of scope;
+; the call has no source line, as if the compiler had inserted it.
 ; IR-LABEL: define void @arg_passed(
 ; IR:         store i32 1, ptr %p
 ; IR-LABEL: define void @to_global(
@@ -75,6 +76,8 @@
 ; IR-LABEL: define void @defined_callee(
 ; IR:         store i32 1, ptr %p
 ; IR-LABEL: define void @library_callee(
+; IR:         store i32 1, ptr %p
+; IR-LABEL: define void @generated_call(
 ; IR:         store i32 1, ptr %p
 
 
@@ -275,6 +278,15 @@ entry:
   ret void, !dbg !153
 }
 
+define void @generated_call(ptr noundef %p) !dbg !300 {
+entry:
+    #dbg_value(ptr %p, !301, !DIExpression(), !302)
+  store i32 1, ptr %p, align 4, !dbg !303
+  call void @unrelated(), !dbg !302
+  store i32 2, ptr %p, align 4, !dbg !304
+  ret void
+}
+
 declare !dbg !154 i32 @puts(ptr noundef) #3
 
 attributes #0 = { nounwind }
@@ -444,3 +456,8 @@ attributes #3 = { nounwind }
 !156 = !{!13, !157}
 !157 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !158, size: 64)
 !158 = !DIDerivedType(tag: DW_TAG_const_type, baseType: !6)
+!300 = distinct !DISubprogram(name: "generated_call", scope: !3, file: !3, line: 101, type: !16, scopeLine: 101, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !2)
+!301 = !DILocalVariable(name: "p", arg: 1, scope: !300, file: !3, line: 101, type: !18)
+!302 = !DILocation(line: 0, scope: !300)
+!303 = !DILocation(line: 102, column: 6, scope: !300)
+!304 = !DILocation(line: 104, column: 6, scope: !300)

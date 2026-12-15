@@ -50,7 +50,7 @@
 ; the call is through a pointer, to a function defined here or to a library
 ; function; nothing overwrites the write in arg_throws_then_nothing; the call is
 ; an invoke, which `nounwind` would turn into a call that the replay cannot
-; stand in for.
+; stand in for; the call has no source line, as if the compiler had inserted it.
 ; IR-LABEL: define void @local_throws(
 ; IR-NOT:     store i32 1
 ; IR-LABEL: define void @passed_throws(
@@ -66,6 +66,8 @@
 ; IR-LABEL: define void @arg_throws_then_nothing(
 ; IR:         store i32 1, ptr %p
 ; IR-LABEL: define void @invoke_throws(
+; IR:         store i32 1, ptr %p
+; IR-LABEL: define void @generated_throws(
 ; IR:         store i32 1, ptr %p
 
 
@@ -232,6 +234,15 @@ lpad:
   resume { ptr, i32 } %lp
 }
 
+define void @generated_throws(ptr noalias noundef %p) !dbg !300 {
+entry:
+    #dbg_value(ptr %p, !301, !DIExpression(), !302)
+  store i32 1, ptr %p, align 4, !dbg !303
+  call void @may_throw(), !dbg !302
+  store i32 2, ptr %p, align 4, !dbg !304
+  ret void
+}
+
 declare i32 @__gxx_personality_v0(...)
 
 attributes #0 = { nounwind }
@@ -361,3 +372,8 @@ attributes #4 = { nocallback nofree nosync nounwind willreturn memory(argmem: re
 !203 = !DILocation(line: 80, column: 3, scope: !200)
 !204 = !DILocation(line: 81, column: 6, scope: !200)
 !205 = !DILocation(line: 0, scope: !200)
+!300 = distinct !DISubprogram(name: "generated_throws", scope: !3, file: !3, line: 90, type: !14, scopeLine: 90, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !2)
+!301 = !DILocalVariable(name: "p", arg: 1, scope: !300, file: !3, line: 90, type: !16)
+!302 = !DILocation(line: 0, scope: !300)
+!303 = !DILocation(line: 91, column: 6, scope: !300)
+!304 = !DILocation(line: 93, column: 6, scope: !300)
