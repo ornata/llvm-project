@@ -60,6 +60,25 @@ public:
 private:
   struct CallSlotPlan;
 
+  /// Whether a call can write its result into the destination of a copy, and
+  /// if not, the first check that failed.
+  enum class CallSlotResult {
+    /// The call can write the destination, and now does.
+    Applicable,
+    /// Nothing known about the callee or the destination would change this.
+    NotApplicable,
+    /// The destination may not be writable where the copy is.
+    DestNotDereferenceable,
+    /// An unwind between the call and the copy could expose the destination.
+    DestVisibleOnUnwind,
+    /// The destination is less aligned than the source.
+    DestNotAligned,
+    /// The call may keep a pointer to the source.
+    SrcCaptured,
+    /// The call may read or write the destination.
+    CallMayAccessDest,
+  };
+
   // Helper functions
   bool runImpl(Function &F, TargetLibraryInfo *TLI, AAResults *AA,
                AssumptionCache *AC, DominatorTree *DT, PostDominatorTree *PDT,
@@ -71,10 +90,11 @@ private:
   bool processMemSetPattern(MemSetPatternInst *MSP, BasicBlock::iterator &BBI);
   bool processMemCpy(MemCpyInst *M, BasicBlock::iterator &BBI);
   bool processMemMove(MemMoveInst *M, BasicBlock::iterator &BBI);
-  bool performCallSlotOptzn(Instruction *cpyLoad, Instruction *cpyStore,
-                            Value *cpyDst, Value *cpySrc, TypeSize cpyLen,
-                            Align cpyAlign, BatchAAResults &BAA,
-                            std::function<CallInst *()> GetC);
+  CallSlotResult performCallSlotOptzn(Instruction *cpyLoad,
+                                      Instruction *cpyStore, Value *cpyDst,
+                                      Value *cpySrc, TypeSize cpyLen,
+                                      Align cpyAlign, BatchAAResults &BAA,
+                                      std::function<CallInst *()> GetC);
   void rewriteCallSlot(const CallSlotPlan &Plan, Instruction *cpyLoad,
                        Instruction *cpyStore, Value *cpyDest, Value *cpySrc);
   bool processMemCpyMemCpyDependence(MemCpyInst *M, MemCpyInst *MDep,

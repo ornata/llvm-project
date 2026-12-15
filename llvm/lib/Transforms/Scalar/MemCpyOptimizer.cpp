@@ -777,12 +777,12 @@ bool MemCpyOptPass::processStoreOfLoad(StoreInst *SI, LoadInst *LI,
     return nullptr;
   };
 
-  bool Changed = performCallSlotOptzn(
+  CallSlotResult CallSlot = performCallSlotOptzn(
       LI, SI, SI->getPointerOperand()->stripPointerCasts(),
       LI->getPointerOperand()->stripPointerCasts(),
       DL.getTypeStoreSize(SI->getOperand(0)->getType()),
       std::min(SI->getAlign(), LI->getAlign()), BAA, GetCall);
-  if (Changed) {
+  if (CallSlot == CallSlotResult::Applicable) {
     eraseInstruction(SI);
     eraseInstruction(LI);
     ++NumMemCpyInstr;
@@ -922,12 +922,10 @@ struct MemCpyOptPass::CallSlotPlan {
 /// Takes a memcpy and a call that it depends on,
 /// and checks for the possibility of a call slot optimization by having
 /// the call write its result directly into the destination of the memcpy.
-bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
-                                         Instruction *cpyStore, Value *cpyDest,
-                                         Value *cpySrc, TypeSize cpySize,
-                                         Align cpyDestAlign,
-                                         BatchAAResults &BAA,
-                                         std::function<CallInst *()> GetC) {
+MemCpyOptPass::CallSlotResult MemCpyOptPass::performCallSlotOptzn(
+    Instruction *cpyLoad, Instruction *cpyStore, Value *cpyDest, Value *cpySrc,
+    TypeSize cpySize, Align cpyDestAlign, BatchAAResults &BAA,
+    std::function<CallInst *()> GetC) {
   // The general transformation to keep in mind is
   //
   //   call @func(..., src, ...)
@@ -944,35 +942,35 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
 
   // We can't optimize scalable types.
   if (cpySize.isScalable())
-    return false;
+    return CallSlotResult::NotApplicable;
 
   // Require that src be an alloca.  This simplifies the reasoning considerably.
   auto *srcAlloca = dyn_cast<AllocaInst>(cpySrc);
   if (!srcAlloca)
-    return false;
+    return CallSlotResult::NotApplicable;
 
   const DataLayout &DL = cpyLoad->getDataLayout();
   // We can't optimize scalable types or variable-length allocas.
   std::optional<TypeSize> SrcAllocaSize = srcAlloca->getAllocationSize(DL);
   if (!SrcAllocaSize || SrcAllocaSize->isScalable())
-    return false;
+    return CallSlotResult::NotApplicable;
   uint64_t srcSize = SrcAllocaSize->getFixedValue();
 
   if (cpySize < srcSize)
-    return false;
+    return CallSlotResult::NotApplicable;
 
   CallInst *C = GetC();
   if (!C)
-    return false;
+    return CallSlotResult::NotApplicable;
 
   // Lifetime marks shouldn't be operated on.
   if (Function *F = C->getCalledFunction())
     if (F->isIntrinsic() && F->getIntrinsicID() == Intrinsic::lifetime_start)
-      return false;
+      return CallSlotResult::NotApplicable;
 
   if (C->getParent() != cpyStore->getParent()) {
     LLVM_DEBUG(dbgs() << "Call Slot: block local restriction\n");
-    return false;
+    return CallSlotResult::NotApplicable;
   }
 
   MemoryLocation DestLoc =
@@ -986,7 +984,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
   if (accessedBetween(BAA, DestLoc, MSSA->getMemoryAccess(C),
                       MSSA->getMemoryAccess(cpyStore), &SkippedLifetimeStart)) {
     LLVM_DEBUG(dbgs() << "Call Slot: Dest pointer modified after call\n");
-    return false;
+    return CallSlotResult::NotApplicable;
   }
 
   // If we need to move a lifetime.start above the call, make sure that we can
@@ -997,7 +995,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
         dyn_cast<Instruction>(SkippedLifetimeStart->getOperand(0));
     if (LifetimeArg && LifetimeArg->getParent() == C->getParent() &&
         C->comesBefore(LifetimeArg))
-      return false;
+      return CallSlotResult::NotApplicable;
   }
 
   // Check that storing to the first srcSize bytes of dest will not cause a
@@ -1016,7 +1014,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
     if (!isGuaranteedToTransferExecutionToSuccessor(C->getIterator(),
                                                     cpyStore->getIterator())) {
       LLVM_DEBUG(dbgs() << "Call Slot: Dest pointer not dereferenceable\n");
-      return false;
+      return CallSlotResult::DestNotDereferenceable;
     }
   }
 
@@ -1036,7 +1034,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
   //     TODO: This is currently not checked.
   if (mayBeVisibleThroughUnwinding(cpyDest, C, cpyStore)) {
     LLVM_DEBUG(dbgs() << "Call Slot: Dest may be visible through unwinding\n");
-    return false;
+    return CallSlotResult::DestVisibleOnUnwind;
   }
 
   // Check that dest points to memory that is at least as aligned as src.
@@ -1046,7 +1044,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
   // bail out.
   if (!isDestSufficientlyAligned && !isa<AllocaInst>(cpyDest)) {
     LLVM_DEBUG(dbgs() << "Call Slot: Dest not sufficiently aligned\n");
-    return false;
+    return CallSlotResult::DestNotAligned;
   }
 
   // Check that src is not accessed except via the call and the memcpy.  This
@@ -1066,7 +1064,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
 
     if (U != C && U != cpyLoad) {
       LLVM_DEBUG(dbgs() << "Call slot: Source accessed by " << *U << "\n");
-      return false;
+      return CallSlotResult::NotApplicable;
     }
   }
 
@@ -1089,7 +1087,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
     if (!isIdentifiedFunctionLocal(DestObj) ||
         PointerMayBeCapturedBefore(DestObj, /* ReturnCaptures */ true, C, DT,
                                    /* IncludeI */ true))
-      return false;
+      return CallSlotResult::SrcCaptured;
 
     MemoryLocation SrcLoc =
         MemoryLocation(srcAlloca, LocationSize::precise(srcSize));
@@ -1115,7 +1113,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
       // Also bail if we hit a terminator, as we don't want to scan into other
       // blocks.
       if (isModOrRefSet(BAA.getModRefInfo(&I, SrcLoc)) || I.isTerminator())
-        return false;
+        return CallSlotResult::SrcCaptured;
     }
   }
 
@@ -1129,7 +1127,7 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
         DT->dominates(GEP->getPointerOperand(), C))
       NeedMoveGEP = true;
     else
-      return false;
+      return CallSlotResult::NotApplicable;
   }
 
   // In addition to knowing that the call does not access src in some
@@ -1142,26 +1140,26 @@ bool MemCpyOptPass::performCallSlotOptzn(Instruction *cpyLoad,
   if (isModOrRefSet(MR))
     MR = BAA.callCapturesBefore(C, DestWithSrcSize, DT);
   if (isModOrRefSet(MR))
-    return false;
+    return CallSlotResult::CallMayAccessDest;
 
   // We can't create address space casts here because we don't know if they're
   // safe for the target.
   if (cpySrc->getType() != cpyDest->getType())
-    return false;
+    return CallSlotResult::NotApplicable;
   for (unsigned ArgI = 0; ArgI < C->arg_size(); ++ArgI)
     if (C->getArgOperand(ArgI)->stripPointerCasts() == cpySrc &&
         cpySrc->getType() != C->getArgOperand(ArgI)->getType())
-      return false;
+      return CallSlotResult::NotApplicable;
 
   if (none_of(C->args(),
               [&](Use &U) { return U->stripPointerCasts() == cpySrc; }))
-    return false;
+    return CallSlotResult::NotApplicable;
 
   // All the checks have passed, so do the transformation.
   rewriteCallSlot({C, srcAlloca, SkippedLifetimeStart,
                    isDestSufficientlyAligned, NeedMoveGEP},
                   cpyLoad, cpyStore, cpyDest, cpySrc);
-  return true;
+  return CallSlotResult::Applicable;
 }
 
 /// Given \p Plan, the call that writes the source of a copy and what moving the
@@ -2001,10 +1999,12 @@ bool MemCpyOptPass::processMemCpy(MemCpyInst *M, BasicBlock::iterator &BBI) {
     if (Instruction *MI = MD->getMemoryInst()) {
       if (auto *CopySize = dyn_cast<ConstantInt>(M->getLength())) {
         if (auto *C = dyn_cast<CallInst>(MI)) {
-          if (performCallSlotOptzn(M, M, M->getDest(), M->getSource(),
+          CallSlotResult CallSlot =
+              performCallSlotOptzn(M, M, M->getDest(), M->getSource(),
                                    TypeSize::getFixed(CopySize->getZExtValue()),
                                    M->getDestAlign().valueOrOne(), BAA,
-                                   [C]() -> CallInst * { return C; })) {
+                                   [C]() -> CallInst * { return C; });
+          if (CallSlot == CallSlotResult::Applicable) {
             LLVM_DEBUG(dbgs() << "Performed call slot optimization:\n"
                               << "    call: " << *C << "\n"
                               << "    memcpy: " << *M << "\n");
