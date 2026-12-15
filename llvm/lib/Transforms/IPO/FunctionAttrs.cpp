@@ -1897,7 +1897,8 @@ static bool InstrBreaksNonConvergent(Instruction &I,
 }
 
 /// Helper for NoUnwind inference predicate InstrBreaksAttribute.
-static bool InstrBreaksNonThrowing(Instruction &I, const SCCNodeSet &SCCNodes) {
+static bool InstrBreaksNonThrowing(const Instruction &I,
+                                   const SCCNodeSet &SCCNodes) {
   if (!I.mayThrow(/* IncludePhaseOneUnwind */ true))
     return false;
   if (const auto *CI = dyn_cast<CallInst>(&I)) {
