@@ -7207,12 +7207,19 @@ bool SwitchReplacement::isLookupTable() { return Kind == LookupTableKind; }
 
 bool SwitchReplacement::isBitMap() { return Kind == BitMapKind; }
 
-static bool isSwitchDense(uint64_t NumCases, uint64_t CaseRange, bool OptSize) {
+/// Given \p OptSize, whether a function is optimized for size, \returns the
+/// percentage of a switch's value range its cases must cover for the switch to
+/// count as dense.
+static uint64_t getMinSwitchDensityPercent(bool OptSize) {
   // 40% is the default density for building a jump table in optsize/minsize
   // mode, 10% is the default density for jump tables. See also
   // TargetLoweringBase::isSuitableForJumpTable(), which this function was based
   // on.
-  const uint64_t MinDensity = OptSize ? 40 : 10;
+  return OptSize ? 40 : 10;
+}
+
+static bool isSwitchDense(uint64_t NumCases, uint64_t CaseRange, bool OptSize) {
+  const uint64_t MinDensity = getMinSwitchDensityPercent(OptSize);
 
   if (CaseRange >= UINT64_MAX / 100)
     return false; // Avoid multiplication overflows below.
@@ -7264,17 +7271,22 @@ getDenseSwitchRangeReductionShift(ArrayRef<int64_t> Values, int64_t Base,
   return Shift;
 }
 
+namespace {
+/// Whether shouldBuildLookupTable allows a lookup table, and if not, why.
+enum class LookupTableVerdict { Build, SizeOverflow, IllegalType, TooSparse };
+} // namespace
+
 /// Determine whether a lookup table should be built for this switch, based on
 /// the number of cases, size of the table, and the types of the results.
 // TODO: We could support larger than legal types by limiting based on the
 // number of loads required and/or table size. If the constants are small we
 // could use smaller table entries and extend after the load.
-static bool shouldBuildLookupTable(SwitchInst *SI, uint64_t TableSize,
-                                   const TargetTransformInfo &TTI,
-                                   const DataLayout &DL,
-                                   const SmallVector<Type *> &ResultTypes) {
+static LookupTableVerdict
+shouldBuildLookupTable(SwitchInst *SI, uint64_t TableSize,
+                       const TargetTransformInfo &TTI, const DataLayout &DL,
+                       const SmallVector<Type *> &ResultTypes) {
   if (SI->getNumCases() > TableSize)
-    return false; // TableSize overflowed.
+    return LookupTableVerdict::SizeOverflow;
 
   bool AllTablesFitInRegister = true;
   bool HasIllegalType = false;
@@ -7296,14 +7308,16 @@ static bool shouldBuildLookupTable(SwitchInst *SI, uint64_t TableSize,
 
   // If each table would fit in a register, we should build it anyway.
   if (AllTablesFitInRegister)
-    return true;
+    return LookupTableVerdict::Build;
 
   // Don't build a table that doesn't fit in-register if it has illegal types.
   if (HasIllegalType)
-    return false;
+    return LookupTableVerdict::IllegalType;
 
   return isSwitchDense(SI->getNumCases(), TableSize,
-                       SI->getFunction()->hasOptSize());
+                       SI->getFunction()->hasOptSize())
+             ? LookupTableVerdict::Build
+             : LookupTableVerdict::TooSparse;
 }
 
 static bool shouldUseSwitchConditionAsTableIndex(
@@ -7524,7 +7538,8 @@ static bool simplifySwitchLookup(SwitchInst *SI, IRBuilder<> &Builder,
       return false;
   }
 
-  if (!shouldBuildLookupTable(SI, TableSize, TTI, DL, ResultTypes))
+  if (shouldBuildLookupTable(SI, TableSize, TTI, DL, ResultTypes) !=
+      LookupTableVerdict::Build)
     return false;
 
   // Compute the table index value.
