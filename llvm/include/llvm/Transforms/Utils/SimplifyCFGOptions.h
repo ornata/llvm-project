@@ -19,6 +19,7 @@
 namespace llvm {
 
 class AssumptionCache;
+class OptimizationRemarkEmitter;
 
 struct SimplifyCFGOptions {
   int BonusInstThreshold = 1;
@@ -35,6 +36,8 @@ struct SimplifyCFGOptions {
   bool SpeculateUnpredictables = false;
 
   AssumptionCache *AC = nullptr;
+  /// Receives the pass's remarks; with none, no remark is built.
+  OptimizationRemarkEmitter *ORE = nullptr;
 
   // Support 'builder' pattern to set members by name at construction time.
   SimplifyCFGOptions &bonusInstThreshold(int I) {
