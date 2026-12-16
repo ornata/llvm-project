@@ -55,6 +55,7 @@
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/BasicBlock.h"
@@ -75,6 +76,7 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Value.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
@@ -1051,6 +1053,61 @@ struct DSEState {
   std::optional<MemoryAccess *> stopWalk(StopKind Kind,
                                          MemoryAccess *Write = nullptr);
 
+  /// The limits that getDomMemoryDef counts down.
+  struct WalkLimits {
+    unsigned Scan;
+    unsigned Walk;
+    unsigned Partial;
+  };
+
+  /// While a walk is replayed for a remark, a call that the walk takes as
+  /// not reading memory.
+  const Instruction *IgnoredReader = nullptr;
+
+  /// A write that DSE did not remove, for a remark.
+  struct KeptWrite {
+    StopKind Kind;
+    /// The write, the write that overwrites it and the call that stopped the
+    /// walk, which later removal may delete.
+    WeakTrackingVH Write;
+    WeakTrackingVH Killer;
+    WeakTrackingVH Call;
+  };
+  SmallVector<KeptWrite, 4> KeptWrites;
+
+  /// \returns true if \p Killer overwrites all of the write \p Write, a
+  /// MemoryDef that DSE could remove for that.
+  bool killsWrite(const MemoryLocationWrapper &Killer, MemoryAccess *Write);
+
+  /// Repeats a walk of getDomMemoryDef, from \p Start with \p Limits, for
+  /// \p Killer, without changing what DSE decides later.
+  /// \returns the write that the walk finds, if \p Killer overwrites it, or
+  /// nullptr.
+  MemoryAccess *replayWalk(const MemoryLocationWrapper &Killer,
+                           MemoryAccess *Start, WalkLimits Limits);
+
+  /// \returns true if \p I calls a function that is only declared, and that is
+  /// not a library function the compiler knows. A programmer can change what
+  /// a declaration says; a definition's attributes are already inferred, and
+  /// a library function's are fixed.
+  bool callsDeclaredFunction(const Instruction *I) const;
+
+  /// \returns true if \p WriteI writes to a function argument or a local
+  /// variable that \p CB is not passed. A programmer can keep such an object
+  /// out of a call's reach (`restrict`, or not taking its address); one that
+  /// the call is passed is probably the call's input.
+  bool isUnpassedObjectWrite(Instruction *WriteI, const CallBase *CB) const;
+
+  /// Given that the walk for \p Killer from \p Start with \p Limits stopped as
+  /// LastStop says, records a write that the walk would have found if a call
+  /// had not stopped it, so that emitKeptWrites reports it if DSE still keeps
+  /// it.
+  void noteKeptWrite(const MemoryLocationWrapper &Killer, MemoryAccess *Start,
+                     WalkLimits Limits);
+
+  /// Reports the writes recorded by noteKeptWrite that are still there.
+  void emitKeptWrites();
+
   /// Returns true if a dependency between \p Current and \p KillingDef is
   /// guaranteed to be loop invariant for the loops that they are in. Either
   /// because they are known to be in the same block, in the same loop level or
@@ -1612,7 +1669,7 @@ bool DSEState::isReadClobber(const MemoryLocation &DefLoc,
 
 bool DSEState::isWalkReadClobber(const MemoryLocation &DefLoc,
                                  Instruction *UseInst) {
-  if (!isReadClobber(DefLoc, UseInst))
+  if (UseInst == IgnoredReader || !isReadClobber(DefLoc, UseInst))
     return false;
   LastStop.Kind = StopKind::Read;
   LastStop.Call = UseInst;
@@ -2667,6 +2724,7 @@ DSEState::eliminateDeadDefs(const MemoryLocationWrapper &KillingLocWrapper) {
     MemoryAccess *Current = ToCheck[I];
     if (Deleted.contains(Current))
       continue;
+    WalkLimits Before = {ScanLimit, WalkerStepLimit, PartialLimit};
     std::optional<MemoryAccess *> MaybeDeadAccess = getDomMemoryDef(
         KillingLocWrapper.MemDef, Current, KillingLocWrapper.MemLoc,
         KillingLocWrapper.UnderlyingObject, ScanLimit, WalkerStepLimit,
@@ -2675,6 +2733,7 @@ DSEState::eliminateDeadDefs(const MemoryLocationWrapper &KillingLocWrapper) {
 
     if (!MaybeDeadAccess) {
       LLVM_DEBUG(dbgs() << "  finished walk\n");
+      noteKeptWrite(KillingLocWrapper, Current, Before);
       continue;
     }
     MemoryAccess *DeadAccess = *MaybeDeadAccess;
@@ -2821,6 +2880,259 @@ bool DSEState::eliminateDeadDefs(const MemoryDefWrapper &KillingDefWrapper) {
   return MadeChange;
 }
 
+bool DSEState::callsDeclaredFunction(const Instruction *I) const {
+  const auto *CB = dyn_cast_or_null<CallBase>(I);
+  const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+  return Callee && !isa<IntrinsicInst>(CB) && Callee->isDeclaration() &&
+         TLI.getLibFunc(*Callee) == LibFunc::NotLibFunc;
+}
+
+bool DSEState::killsWrite(const MemoryLocationWrapper &Killer,
+                          MemoryAccess *Write) {
+  auto *WriteDef = dyn_cast<MemoryDef>(Write);
+  if (!WriteDef)
+    return false;
+  Instruction *WriteI = WriteDef->getMemoryInst();
+  std::optional<MemoryLocation> WriteLoc = getLocForWrite(WriteI);
+  if (!WriteLoc || !isa<StoreInst, MemIntrinsic>(WriteI))
+    return false;
+  int64_t KillerOffset = 0;
+  int64_t WriteOffset = 0;
+  return isOverwrite(Killer.DefInst, WriteI, Killer.MemLoc, *WriteLoc,
+                     KillerOffset, WriteOffset) == OW_Complete;
+}
+
+MemoryAccess *DSEState::replayWalk(const MemoryLocationWrapper &Killer,
+                                   MemoryAccess *Start, WalkLimits Limits) {
+  // The walk caches what it learns and records where it started from. Put
+  // them back, so that DSE decides the same with and without the remark.
+  auto SavedCapturedBeforeReturn = CapturedBeforeReturn;
+  auto SavedInvisibleToCallerAfterRet = InvisibleToCallerAfterRet;
+  auto SavedInvisibleToCallerAfterRetBounded = InvisibleToCallerAfterRetBounded;
+  MemoryAccess *Optimized = Killer.MemDef->getOptimized();
+  std::optional<MemoryAccess *> Write = getDomMemoryDef(
+      Killer.MemDef, Start, Killer.MemLoc, Killer.UnderlyingObject, Limits.Scan,
+      Limits.Walk, isMemTerminatorInst(Killer.DefInst), Limits.Partial,
+      Killer.DefByInitializesAttr);
+  bool Kills = Write && killsWrite(Killer, *Write);
+  CapturedBeforeReturn = std::move(SavedCapturedBeforeReturn);
+  InvisibleToCallerAfterRet = std::move(SavedInvisibleToCallerAfterRet);
+  InvisibleToCallerAfterRetBounded =
+      std::move(SavedInvisibleToCallerAfterRetBounded);
+  if (Optimized)
+    Killer.MemDef->setOptimized(Optimized);
+  else
+    Killer.MemDef->resetOptimized();
+  return Kills ? *Write : nullptr;
+}
+
+bool DSEState::isUnpassedObjectWrite(Instruction *WriteI,
+                                     const CallBase *CB) const {
+  const Value *UO = getUnderlyingObject(getLocForWrite(WriteI)->Ptr);
+  return isa<Argument, AllocaInst>(UO) &&
+         none_of(CB->args(), [UO](const Use &U) {
+           return getUnderlyingObject(U.get()) == UO;
+         });
+}
+
+void DSEState::noteKeptWrite(const MemoryLocationWrapper &Killer,
+                             MemoryAccess *Start, WalkLimits Limits) {
+  if (!ORE || LastStop.Kind != StopKind::Read ||
+      !callsDeclaredFunction(LastStop.Call) ||
+      isMemTerminatorInst(Killer.DefInst))
+    return;
+  Instruction *Call = LastStop.Call;
+  IgnoredReader = Call;
+  MemoryAccess *Write = replayWalk(Killer, Start, Limits);
+  IgnoredReader = nullptr;
+  if (!Write)
+    return;
+  Instruction *WriteI = cast<MemoryDef>(Write)->getMemoryInst();
+  if (isUnpassedObjectWrite(WriteI, cast<CallBase>(Call)))
+    KeptWrites.push_back({StopKind::Read, WriteI, Killer.DefInst, Call});
+}
+
+/// \returns a remark of type \p RemarkT named \p Name about \p I. If \p I comes
+/// from inlined code, the remark is reported at the outermost call site in
+/// \p I's function.
+template <typename RemarkT>
+static RemarkT makeRemark(StringRef Name, const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  if (!Loc || !Loc->getInlinedAt())
+    return RemarkT(DEBUG_TYPE, Name, I);
+  const DILocation *CallSite = Loc->getInlinedAt();
+  while (const DILocation *Outer = CallSite->getInlinedAt())
+    CallSite = Outer;
+  return RemarkT(DEBUG_TYPE, Name, DiagnosticLocation(DebugLoc(CallSite)),
+                 I->getParent());
+}
+
+/// \returns \p Name without the template arguments that a C++ or Rust
+/// function's name ends in, which can be longer than a line is wide.
+static StringRef dropTemplateArgs(StringRef Name) {
+  size_t Pos = Name.find('<');
+  if (Pos == StringRef::npos || Name.take_front(Pos).ends_with("operator"))
+    return Name;
+  return Name.take_front(Pos);
+}
+
+/// Given \p R, a remark about \p I made by makeRemark, ends its line with the
+/// name of the function that the outermost call site inlined, if \p I comes
+/// from inlined code.
+static void appendInlinedFrom(DiagnosticInfoOptimizationBase &R,
+                              const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  if (!Loc || !Loc->getInlinedAt())
+    return;
+  // Each inlinedAt is the call site of the function the location before it is
+  // in; the last one is in I's function.
+  const DILocation *Inlined = Loc;
+  while (Inlined->getInlinedAt()->getInlinedAt())
+    Inlined = Inlined->getInlinedAt();
+  R << " (inlined from '"
+    << ore::NV("Inlined", dropTemplateArgs(
+                              Inlined->getScope()->getSubprogram()->getName()))
+    << "')";
+}
+
+/// Given \p R, a remark about \p I after ore::setExtraArgs(), adds where \p I
+/// is in the function that its outermost call site inlined, if it is.
+static void appendInlinedLoc(DiagnosticInfoOptimizationBase &R,
+                             const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  if (Loc && Loc->getInlinedAt())
+    R << ore::NV("InlinedLoc", I->getDebugLoc());
+}
+
+/// \returns true if \p DVR says that its variable is in the function, or
+/// inlined copy of one, that \p AtLoc is in.
+static bool isInScopeOf(const DbgVariableRecord &DVR, const DILocation *AtLoc) {
+  const DILocation *VarLoc = DVR.getDebugLoc().get();
+  return VarLoc && VarLoc->getInlinedAt() == AtLoc->getInlinedAt() &&
+         VarLoc->getScope()->getSubprogram() ==
+             AtLoc->getScope()->getSubprogram();
+}
+
+/// \returns true if \p DVR says that its variable holds \p V unchanged, in the
+/// function, or inlined copy of one, that \p AtLoc is in.
+static bool holdsValueAt(const DbgVariableRecord &DVR, const Value *V,
+                         const DILocation *AtLoc) {
+  // A record with an expression describes a value computed from its operand.
+  return !DVR.isDbgDeclare() && DVR.getNumVariableLocationOps() == 1 &&
+         DVR.getVariableLocationOp(0) == V &&
+         DVR.getExpression()->getNumElements() == 0 && isInScopeOf(DVR, AtLoc);
+}
+
+/// \returns the name of the source variable that holds the pointer \p V at
+/// \p At: the variable whose last debug record before \p At, in the blocks
+/// that \p DT says dominate \p At, says it holds \p V in the function, or
+/// inlined copy of one, that \p At comes from. \returns an empty string if
+/// there is no such variable.
+static StringRef getPointerVariableName(const Value *V, const Instruction *At,
+                                        const DominatorTree &DT) {
+  const DILocation *AtLoc = At->getDebugLoc().get();
+  if (!AtLoc)
+    return StringRef();
+  // Walk back from At; the first record of each variable is its value at At.
+  SmallPtrSet<const DILocalVariable *, 8> Seen;
+  const BasicBlock *AtBB = At->getParent();
+  for (const DomTreeNode *Node = DT.getNode(AtBB); Node;
+       Node = Node->getIDom()) {
+    const BasicBlock *BB = Node->getBlock();
+    auto End = BB == AtBB ? std::next(At->getIterator()) : BB->end();
+    for (const Instruction &I : reverse(make_range(BB->begin(), End)))
+      for (const DbgVariableRecord &DVR :
+           reverse(filterDbgVars(I.getDbgRecordRange())))
+        if (Seen.insert(DVR.getVariable()).second &&
+            holdsValueAt(DVR, V, AtLoc))
+          return DVR.getVariable()->getName();
+  }
+  return StringRef();
+}
+
+/// \returns the name of the source variable that the object \p UO, which \p At
+/// writes to, is, or the pointer variable that holds it. \returns an empty
+/// string if debug info names none.
+static StringRef getObjectName(const Value *UO, const Instruction *At,
+                               const DominatorTree &DT) {
+  const DILocation *AtLoc = At->getDebugLoc().get();
+  if (!AtLoc)
+    return StringRef();
+  if (const auto *GV = dyn_cast<GlobalVariable>(UO)) {
+    SmallVector<DIGlobalVariableExpression *, 1> GVEs;
+    GV->getDebugInfo(GVEs);
+    return GVEs.empty() ? StringRef() : GVEs.front()->getVariable()->getName();
+  }
+  if (!isa<AllocaInst>(UO))
+    return getPointerVariableName(UO, At, DT);
+  for (DbgVariableRecord *DVR : findDVRDeclares(const_cast<Value *>(UO)))
+    if (isInScopeOf(*DVR, AtLoc))
+      return DVR->getVariable()->getName();
+  return StringRef();
+}
+
+/// \returns the name of the function that \p CB calls, as the programmer
+/// wrote it.
+static std::string getCalleeName(const CallBase *CB) {
+  const Function *Callee = CB->getCalledFunction();
+  if (const DISubprogram *SP = Callee->getSubprogram())
+    return dropTemplateArgs(SP->getName()).str();
+  return dropTemplateArgs(demangle(Callee->getName())).str();
+}
+
+/// \returns true if \p Loc names a source line, which one that the compiler
+/// made up does not.
+static bool hasSourceLine(const DebugLoc &Loc) { return Loc && Loc.getLine(); }
+
+/// Given \p R, a remark about a write, after ore::setExtraArgs(), adds \p Loc
+/// under the key \p Key if it names a line.
+static void appendLocation(OptimizationRemarkMissed &R, StringRef Key,
+                           const DebugLoc &Loc) {
+  if (hasSourceLine(Loc))
+    R << ore::NV(Key, Loc);
+}
+
+/// Given \p R, a remark about a write, appends "write to 'x' not removed: ",
+/// naming the variable 'x' that the write is to or through, if debug info
+/// names one.
+static void appendKeptWrite(OptimizationRemarkMissed &R, StringRef ObjectName,
+                            bool IsPointer) {
+  R << "write";
+  if (!ObjectName.empty())
+    R << (IsPointer ? " through '" : " to '") << ore::NV("Variable", ObjectName)
+      << "'";
+  R << " not removed: ";
+}
+
+void DSEState::emitKeptWrites() {
+  SmallPtrSet<const Instruction *, 4> Reported;
+  for (const KeptWrite &K : KeptWrites) {
+    Value *Write = K.Write;
+    Value *Killer = K.Killer;
+    Value *Call = K.Call;
+    auto *WriteI = dyn_cast_or_null<Instruction>(Write);
+    auto *KillerI = dyn_cast_or_null<Instruction>(Killer);
+    auto *CB = dyn_cast_or_null<CallBase>(Call);
+    if (!WriteI || !KillerI || !CB || !hasSourceLine(WriteI->getDebugLoc()) ||
+        !Reported.insert(WriteI).second)
+      continue;
+    const Value *UO = getUnderlyingObject(getLocForWrite(WriteI)->Ptr);
+    ORE->emit([&] {
+      auto R = makeRemark<OptimizationRemarkMissed>("WriteReadByCall", WriteI);
+      appendKeptWrite(R, getObjectName(UO, WriteI, DT),
+                      !isa<AllocaInst, GlobalVariable>(UO));
+      R << "call to '" << ore::NV("Callee", getCalleeName(CB))
+        << "' may read it";
+      appendInlinedFrom(R, WriteI);
+      R << ore::setExtraArgs();
+      appendLocation(R, "OverwriteLoc", KillerI->getDebugLoc());
+      appendLocation(R, "CallLoc", CB->getDebugLoc());
+      appendInlinedLoc(R, WriteI);
+      return R;
+    });
+  }
+}
+
 static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
                                 DominatorTree &DT, PostDominatorTree &PDT,
                                 const TargetLibraryInfo &TLI,
@@ -2854,6 +3166,7 @@ static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
     Instruction *DeadInst = State.ToRemove.pop_back_val();
     DeadInst->eraseFromParent();
   }
+  State.emitKeptWrites();
 
   return MadeChange;
 }
