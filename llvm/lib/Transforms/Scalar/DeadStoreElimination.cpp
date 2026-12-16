@@ -3367,6 +3367,18 @@ static void appendLimitReason(OptimizationRemarkMissed &R, bool IsScan,
     << "=" << ore::NV("Needed", Needed) << " would allow it";
 }
 
+/// \returns true if \p I is in code from a system header, such as the C++
+/// library's, which a programmer does not edit.
+static bool isInSystemHeader(const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  if (!Loc)
+    return false;
+  std::string Path = (Loc->getDirectory() + "/" + Loc->getFilename()).str();
+  return StringRef(Path).contains("/usr/include/") ||
+         StringRef(Path).contains("/c++/v1/") ||
+         StringRef(Path).contains(".sdk/");
+}
+
 /// \returns true if a write DSE kept, \p WriteI, can still be reported at its
 /// source line: it, the write \p KillerI that overwrites it and, if \p IsCall,
 /// the call \p CB that stopped the walk are still there, and the call has a
@@ -3374,7 +3386,8 @@ static void appendLimitReason(OptimizationRemarkMissed &R, bool IsScan,
 static bool isReportable(const Instruction *WriteI, const Instruction *KillerI,
                          const CallBase *CB, bool IsCall) {
   return WriteI && KillerI && hasSourceLine(WriteI->getDebugLoc()) &&
-         (!IsCall || (CB && hasSourceLine(CB->getDebugLoc())));
+         (!IsCall || (CB && hasSourceLine(CB->getDebugLoc()) &&
+                      !(isInSystemHeader(WriteI) && isInSystemHeader(CB))));
 }
 
 void DSEState::emitKeptWrite(const KeptWrite &K, Instruction *WriteI,
