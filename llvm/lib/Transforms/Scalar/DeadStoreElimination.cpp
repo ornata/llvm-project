@@ -1076,6 +1076,9 @@ struct DSEState {
     WeakTrackingVH Write;
     WeakTrackingVH Killer;
     WeakTrackingVH Call;
+    /// The value of the limit that would let DSE remove the write, for
+    /// StopKind::ScanLimit and StopKind::PathLimit.
+    unsigned Needed = 0;
   };
   SmallVector<KeptWrite, 4> KeptWrites;
 
@@ -1104,10 +1107,26 @@ struct DSEState {
 
   /// Given that the walk for \p Killer from \p Start with \p Limits stopped as
   /// LastStop says, records a write that the walk would have found if a call
-  /// had not stopped it, so that emitKeptWrites reports it if DSE still keeps
-  /// it.
+  /// had not stopped it, or if a limit had been higher, so that emitKeptWrites
+  /// reports it if DSE still keeps it.
   void noteKeptWrite(const MemoryLocationWrapper &Killer, MemoryAccess *Start,
                      WalkLimits Limits);
+
+  /// noteKeptWrite for a walk that a call stopped.
+  void noteCallKeptWrite(const MemoryLocationWrapper &Killer,
+                         MemoryAccess *Start, WalkLimits Limits);
+
+  /// noteKeptWrite for a walk that a limit stopped.
+  void noteLimitKeptWrite(const MemoryLocationWrapper &Killer,
+                          MemoryAccess *Start, WalkLimits Limits);
+
+  /// \returns the smallest value of the limit that \p Kind names, at which a
+  /// walk for \p Killer from \p Start with \p Limits finds \p Write, or 0 if
+  /// no value up to a bound does. For StopKind::ScanLimit it is what is left
+  /// of the limit for the walk.
+  unsigned findNeededLimit(const MemoryLocationWrapper &Killer,
+                           MemoryAccess *Start, WalkLimits Limits,
+                           StopKind Kind, MemoryAccess *Write);
 
   /// Reports the writes recorded by noteKeptWrite that are still there.
   void emitKeptWrites();
@@ -2942,10 +2961,27 @@ bool DSEState::isUnpassedObjectWrite(Instruction *WriteI,
 
 void DSEState::noteKeptWrite(const MemoryLocationWrapper &Killer,
                              MemoryAccess *Start, WalkLimits Limits) {
+  if (!ORE || isMemTerminatorInst(Killer.DefInst))
+    return;
+  switch (LastStop.Kind) {
+  case StopKind::Read:
+  case StopKind::Throw:
+    noteCallKeptWrite(Killer, Start, Limits);
+    return;
+  case StopKind::ScanLimit:
+  case StopKind::PathLimit:
+    noteLimitKeptWrite(Killer, Start, Limits);
+    return;
+  case StopKind::Other:
+    return;
+  }
+}
+
+void DSEState::noteCallKeptWrite(const MemoryLocationWrapper &Killer,
+                                 MemoryAccess *Start, WalkLimits Limits) {
   StopKind Kind = LastStop.Kind;
   Instruction *Call = LastStop.Call;
-  if (!ORE || (Kind != StopKind::Read && Kind != StopKind::Throw) ||
-      !callsDeclaredFunction(Call) || isMemTerminatorInst(Killer.DefInst))
+  if (!callsDeclaredFunction(Call))
     return;
   const Instruction *&Ignored =
       Kind == StopKind::Read ? IgnoredReader : IgnoredThrower;
@@ -2958,6 +2994,53 @@ void DSEState::noteKeptWrite(const MemoryLocationWrapper &Killer,
   if (Kind == StopKind::Throw ||
       isUnpassedObjectWrite(WriteI, cast<CallBase>(Call)))
     KeptWrites.push_back({Kind, WriteI, Killer.DefInst, Call});
+}
+
+unsigned DSEState::findNeededLimit(const MemoryLocationWrapper &Killer,
+                                   MemoryAccess *Start, WalkLimits Limits,
+                                   StopKind Kind, MemoryAccess *Write) {
+  // The most that a flag is worth raising: a larger value would also take
+  // longer to check than the programmer should be asked to wait for.
+  constexpr unsigned MaxLimit = 4096;
+  unsigned SavedPathCheckLimit = PathCheckLimit;
+  unsigned &Raised = Kind == StopKind::ScanLimit ? Limits.Scan : PathCheckLimit;
+  auto Finds = [&](unsigned Limit) {
+    Raised = Limit;
+    return replayWalk(Killer, Start, Limits) == Write;
+  };
+  // The walk finds more as the limit grows, so double it until it finds the
+  // write, and then search between the last two values.
+  unsigned Low = Raised;
+  unsigned High = std::max(Low, 1u) * 2;
+  while (High <= MaxLimit && !Finds(High)) {
+    Low = High;
+    High *= 2;
+  }
+  unsigned Needed = 0;
+  if (High <= MaxLimit) {
+    while (High - Low > 1) {
+      unsigned Mid = Low + (High - Low) / 2;
+      (Finds(Mid) ? High : Low) = Mid;
+    }
+    Needed = High;
+  }
+  PathCheckLimit = SavedPathCheckLimit;
+  return Needed;
+}
+
+void DSEState::noteLimitKeptWrite(const MemoryLocationWrapper &Killer,
+                                  MemoryAccess *Start, WalkLimits Limits) {
+  StopKind Kind = LastStop.Kind;
+  MemoryAccess *Write = LastStop.Write;
+  unsigned Needed = findNeededLimit(Killer, Start, Limits, Kind, Write);
+  if (!Needed)
+    return;
+  // The walk's remaining scan limit is what the earlier walks for this write
+  // left of the flag's value.
+  if (Kind == StopKind::ScanLimit)
+    Needed += Opts.dse_memoryssa_scanlimit - Limits.Scan;
+  KeptWrites.push_back({Kind, cast<MemoryDef>(Write)->getMemoryInst(),
+                        Killer.DefInst, nullptr, Needed});
 }
 
 /// \returns a remark of type \p RemarkT named \p Name about \p I. If \p I comes
@@ -3112,6 +3195,39 @@ static void appendKeptWrite(OptimizationRemarkMissed &R, StringRef ObjectName,
   R << " not removed: ";
 }
 
+/// \returns the name of the remark about a write kept for \p Kind.
+static StringRef getKeptWriteRemarkName(DSEState::StopKind Kind) {
+  switch (Kind) {
+  case DSEState::StopKind::Read:
+    return "WriteReadByCall";
+  case DSEState::StopKind::Throw:
+    return "WriteVisibleOnThrow";
+  case DSEState::StopKind::ScanLimit:
+    return "WriteScanLimit";
+  case DSEState::StopKind::PathLimit:
+    return "WritePathLimit";
+  case DSEState::StopKind::Other:
+    break;
+  }
+  llvm_unreachable("a write is only kept for a call or a limit");
+}
+
+/// Given \p R, appends why the call \p CB kept a write: that it may read it
+/// though it is not passed it, or may throw.
+static void appendCallReason(OptimizationRemarkMissed &R, bool IsRead,
+                             const CallBase *CB) {
+  R << "call to '" << ore::NV("Callee", getCalleeName(CB)) << "' "
+    << (IsRead ? "may read it" : "may throw or panic");
+}
+
+/// Given \p R, appends why the limit \p Flag, which allows \p Limit, kept a
+/// write: that checking it took more, and the value that would let it through.
+static void appendLimitReason(OptimizationRemarkMissed &R, StringRef Checked,
+                              StringRef Flag, unsigned Limit, unsigned Needed) {
+  R << Checked << " limit reached (Limit=" << ore::NV("Limit", Limit) << "); "
+    << Flag << "=" << ore::NV("Needed", Needed) << " would allow it";
+}
+
 void DSEState::emitKeptWrites() {
   SmallPtrSet<const Instruction *, 4> Reported;
   for (const KeptWrite &K : KeptWrites) {
@@ -3121,22 +3237,31 @@ void DSEState::emitKeptWrites() {
     auto *WriteI = dyn_cast_or_null<Instruction>(Write);
     auto *KillerI = dyn_cast_or_null<Instruction>(Killer);
     auto *CB = dyn_cast_or_null<CallBase>(Call);
-    if (!WriteI || !KillerI || !CB || !hasSourceLine(WriteI->getDebugLoc()) ||
+    bool IsCall = K.Kind == StopKind::Read || K.Kind == StopKind::Throw;
+    if (!WriteI || !KillerI || (IsCall && !CB) ||
+        !hasSourceLine(WriteI->getDebugLoc()) ||
         !Reported.insert(WriteI).second)
       continue;
     const Value *UO = getUnderlyingObject(getLocForWrite(WriteI)->Ptr);
     ORE->emit([&] {
-      bool IsRead = K.Kind == StopKind::Read;
       auto R = makeRemark<OptimizationRemarkMissed>(
-          IsRead ? "WriteReadByCall" : "WriteVisibleOnThrow", WriteI);
+          getKeptWriteRemarkName(K.Kind), WriteI);
       appendKeptWrite(R, getObjectName(UO, WriteI, DT),
                       !isa<AllocaInst, GlobalVariable>(UO));
-      R << "call to '" << ore::NV("Callee", getCalleeName(CB)) << "' "
-        << (IsRead ? "may read it" : "may throw or panic");
+      if (IsCall)
+        appendCallReason(R, K.Kind == StopKind::Read, CB);
+      else if (K.Kind == StopKind::ScanLimit)
+        appendLimitReason(R, "scan", "-dse-memoryssa-scanlimit",
+                          Opts.dse_memoryssa_scanlimit, K.Needed);
+      else
+        appendLimitReason(R, "path check", "-dse-memoryssa-path-check-limit",
+                          Opts.dse_memoryssa_path_check_limit, K.Needed);
       appendInlinedFrom(R, WriteI);
       R << ore::setExtraArgs();
-      appendLocation(R, "OverwriteLoc", KillerI->getDebugLoc());
-      appendLocation(R, "CallLoc", CB->getDebugLoc());
+      if (K.Kind != StopKind::PathLimit)
+        appendLocation(R, "OverwriteLoc", KillerI->getDebugLoc());
+      if (IsCall)
+        appendLocation(R, "CallLoc", CB->getDebugLoc());
       appendInlinedLoc(R, WriteI);
       return R;
     });
