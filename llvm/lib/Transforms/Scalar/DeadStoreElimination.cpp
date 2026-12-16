@@ -3062,17 +3062,41 @@ void DSEState::noteLimitKeptWrite(const MemoryLocationWrapper &Killer,
                         Killer.DefInst, nullptr, Needed});
 }
 
+/// \returns true if \p Loc names a source line, which one that the compiler
+/// made up does not.
+static bool hasSourceLine(const DebugLoc &Loc) { return Loc && Loc.getLine(); }
+
+/// Given the location \p Loc of an instruction from inlined code, sets
+/// \p CallSite to the outermost call site in the instruction's function that
+/// names a source line, as the compiler makes up the line of some, such as the
+/// calls of a Swift function's generated code, and \p Inlined to the location
+/// in the function that call inlined.
+static void findInlinedSite(const DILocation *Loc, const DILocation *&Inlined,
+                            const DILocation *&CallSite) {
+  // Each inlinedAt is the call site of the function the location before it is
+  // in, and the last one is in the instruction's function.
+  Inlined = nullptr;
+  CallSite = nullptr;
+  const DILocation *Callee = Loc;
+  for (const DILocation *Site = Loc->getInlinedAt(); Site;
+       Callee = Site, Site = Site->getInlinedAt()) {
+    if (!CallSite || hasSourceLine(DebugLoc(Site))) {
+      Inlined = Callee;
+      CallSite = Site;
+    }
+  }
+}
+
 /// \returns a remark of type \p RemarkT named \p Name about \p I. If \p I comes
 /// from inlined code, the remark is reported at the outermost call site in
-/// \p I's function.
+/// \p I's function that names a source line.
 template <typename RemarkT>
 static RemarkT makeRemark(StringRef Name, const Instruction *I) {
   const DILocation *Loc = I->getDebugLoc().get();
   if (!Loc || !Loc->getInlinedAt())
     return RemarkT(DEBUG_TYPE, Name, I);
-  const DILocation *CallSite = Loc->getInlinedAt();
-  while (const DILocation *Outer = CallSite->getInlinedAt())
-    CallSite = Outer;
+  const DILocation *Inlined, *CallSite;
+  findInlinedSite(Loc, Inlined, CallSite);
   return RemarkT(DEBUG_TYPE, Name, DiagnosticLocation(DebugLoc(CallSite)),
                  I->getParent());
 }
@@ -3087,18 +3111,15 @@ static StringRef dropTemplateArgs(StringRef Name) {
 }
 
 /// Given \p R, a remark about \p I made by makeRemark, ends its line with the
-/// name of the function that the outermost call site inlined, if \p I comes
-/// from inlined code.
+/// name of the function that the call site it is reported at inlined, if \p I
+/// comes from inlined code.
 static void appendInlinedFrom(DiagnosticInfoOptimizationBase &R,
                               const Instruction *I) {
   const DILocation *Loc = I->getDebugLoc().get();
   if (!Loc || !Loc->getInlinedAt())
     return;
-  // Each inlinedAt is the call site of the function the location before it is
-  // in; the last one is in I's function.
-  const DILocation *Inlined = Loc;
-  while (Inlined->getInlinedAt()->getInlinedAt())
-    Inlined = Inlined->getInlinedAt();
+  const DILocation *Inlined, *CallSite;
+  findInlinedSite(Loc, Inlined, CallSite);
   R << " (inlined from '"
     << ore::NV("Inlined", dropTemplateArgs(
                               Inlined->getScope()->getSubprogram()->getName()))
@@ -3106,7 +3127,7 @@ static void appendInlinedFrom(DiagnosticInfoOptimizationBase &R,
 }
 
 /// Given \p R, a remark about \p I after ore::setExtraArgs(), adds where \p I
-/// is in the function that its outermost call site inlined, if it is.
+/// is in the function that its call site inlined, if it is.
 static void appendInlinedLoc(DiagnosticInfoOptimizationBase &R,
                              const Instruction *I) {
   const DILocation *Loc = I->getDebugLoc().get();
@@ -3227,10 +3248,6 @@ static std::string getCalleeName(const CallBase *CB) {
     Name.resize(Hash);
   return dropTemplateArgs(Name).str();
 }
-
-/// \returns true if \p Loc names a source line, which one that the compiler
-/// made up does not.
-static bool hasSourceLine(const DebugLoc &Loc) { return Loc && Loc.getLine(); }
 
 /// Given \p R, a remark about a write, after ore::setExtraArgs(), adds \p Loc
 /// under the key \p Key if it names a line.
