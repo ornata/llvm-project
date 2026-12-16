@@ -2396,6 +2396,7 @@ struct CheckRemarkState {
   SmallVectorImpl<StackEntry> &DFSInStack;
   SourceLang Lang;
   SmallPtrSet<const Instruction *, 8> Reported;
+  SmallPtrSet<const Instruction *, 8> Removed;
 
   CheckRemarkState(OptimizationRemarkEmitter &ORE, const DominatorTree &DT,
                    ArrayRef<FactOrCheck> WorkList,
@@ -2885,14 +2886,15 @@ static MissedCheckReason explainKeptCheck(const KeptCheck &C,
 /// The most facts a remark prints; the rest go to its extra arguments.
 static constexpr unsigned MaxPrintedFacts = 2;
 
-/// Given \p R, appends \p FactTexts, as 'a', 'a' and 'b', or 'a', 'b' and more.
+/// Given \p R, appends \p FactTexts under \p Key, as 'a', 'a' and 'b', or 'a',
+/// 'b' and more.
 static void appendFacts(DiagnosticInfoOptimizationBase &R,
-                        ArrayRef<std::string> FactTexts) {
+                        ArrayRef<std::string> FactTexts, StringRef Key) {
   for (auto [Idx, Text] : enumerate(FactTexts.take_front(MaxPrintedFacts)))
     R << (Idx == 0                ? ""
           : FactTexts.size() == 2 ? " and "
                                   : ", ")
-      << "'" << ore::NV("Known", Text) << "'";
+      << "'" << ore::NV(Key, Text) << "'";
   if (FactTexts.size() > MaxPrintedFacts)
     R << " and more";
 }
@@ -3041,7 +3043,7 @@ static void appendReason(OptimizationRemarkMissed &R,
   switch (Reason.Kind) {
   case MissedCheckReason::NotImplied:
     R << (Reason.Related ? "known " : "only ");
-    appendFacts(R, FactTexts);
+    appendFacts(R, FactTexts, "Known");
     R << (Reason.Related
               ? (FactTexts.size() == 1 ? " is not enough" : " are not enough")
               : (FactTexts.size() == 1 ? " is known" : " are known"));
@@ -3165,6 +3167,106 @@ static bool remarkCheckNotRemoved(CheckRemarkState *RS,
   return false;
 }
 
+/// \returns true if \p Facts alone, in a system that knows only the arguments
+/// of \p F, imply \p C.
+static bool isImpliedByFacts(const KeptCheck &C, ArrayRef<ConditionTy> Facts,
+                             Function &F) {
+  SmallVector<Value *> Args(llvm::make_pointer_range(F.args()));
+  ConstraintInfo Local(F.getDataLayout(), Args);
+  SmallVector<StackEntry, 8> Stack;
+  for (const ConditionTy &Fact : Facts)
+    addFactForRemark(Fact, Local, 0, 0, Stack);
+  return isImpliedForRemark(C, Local);
+}
+
+static constexpr unsigned MaxReasonFacts = 6;
+
+/// \returns a smallest set of the facts in \p DFSInStack about \p C that alone
+/// imply it, or none if those facts together do not.
+static SmallVector<ConditionTy, 4>
+getImplyingFacts(const KeptCheck &C, ArrayRef<StackEntry> DFSInStack,
+                 ConstraintInfo &Info, Function &F) {
+  bool Related;
+  SmallVector<ConditionTy, 4> Facts =
+      getKnownFacts(C, DFSInStack, Info, MaxReasonFacts, Related);
+  if (Facts.empty() || !isImpliedByFacts(C, Facts, F))
+    return {};
+  for (unsigned I = Facts.size(); I-- > 0 && Facts.size() > 1;) {
+    SmallVector<ConditionTy, 4> Rest(Facts);
+    Rest.erase(Rest.begin() + I);
+    if (isImpliedByFacts(C, Rest, F))
+      Facts = std::move(Rest);
+  }
+  return Facts;
+}
+
+static OptimizationRemark buildRemovedRemark(const KeptCheck &C,
+                                             Instruction *Cmp, bool IsCheck,
+                                             ArrayRef<ConditionTy> Facts,
+                                             ArrayRef<std::string> FactTexts,
+                                             const DominatorTree &DT) {
+  auto R = makeRemark<OptimizationRemark>("CondsRemoved", Cmp);
+  R << (IsCheck ? "run-time check" : "comparison");
+  std::string Text = getConditionText(C.Pred, C.A, C.B, Cmp, DT);
+  if (!Text.empty())
+    R << " '" << ore::NV("Condition", Text) << "'";
+  R << " removed: ";
+  if (FactTexts.size() == 1 && FactTexts.front() == Text) {
+    R << "an earlier test shows it";
+  } else if (FactTexts.empty()) {
+    R << (IsCheck ? "it always passes" : "its result is known");
+  } else {
+    R << "implied by ";
+    appendFacts(R, FactTexts, "Because");
+  }
+  appendInlinedFrom(R, Cmp);
+  R << DiagnosticInfoOptimizationBase::setExtraArgs();
+  for (const std::string &FactText : FactTexts.drop_front(
+           std::min<size_t>(FactTexts.size(), MaxPrintedFacts)))
+    R << ore::NV("Because", FactText);
+  R << ore::NV("Check", Cmp)
+    << ore::NV("CheckIR", getConditionIR(C.Pred, C.A, C.B));
+  for (const ConditionTy &F : Facts)
+    R << ore::NV("Fact", getConditionIR(F.Pred, F.Op0, F.Op1));
+  return R;
+}
+
+/// Given \p Cmp, the compare `\p A \p Pred \p B` at \p Entry that the pass
+/// replaces with \p IsTrue, emits a passed remark with the facts that imply
+/// it, if it can name them all.
+static void remarkCondRemoved(CheckRemarkState *RS, const FactOrCheck &Entry,
+                              CmpPredicate Pred, Value *A, Value *B,
+                              Instruction *Cmp, bool IsTrue,
+                              ConstraintInfo &Info) {
+  if (!RS || !RS->Removed.insert(Cmp).second)
+    return;
+  const DILocation *Loc = getOutermostLoc(Cmp->getDebugLoc().get());
+  if (Loc && Loc->getLine() == 0)
+    return;
+  bool IsCheck = any_of(Cmp->users(), [IsTrue](const User *U) {
+    const auto *Br = dyn_cast<CondBrInst>(U);
+    return Br && getPassingResult(*Br) == IsTrue;
+  });
+  KeptCheck C(Entry, IsTrue ? Pred : CmpPredicate::getInverse(Pred), A, B,
+              nullptr);
+  collectVariables(A, Info, C.AVars);
+  collectVariables(B, Info, C.BVars);
+  SmallVector<ConditionTy, 4> Facts =
+      getImplyingFacts(C, RS->DFSInStack, Info, *Cmp->getFunction());
+  SmallVector<std::string, 4> FactTexts;
+  for (const ConditionTy &F : Facts) {
+    std::string Text = getConditionText(F.Pred, F.Op0, F.Op1, Cmp, RS->DT);
+    if (Text.empty()) {
+      FactTexts.clear();
+      break;
+    }
+    FactTexts.push_back(Text);
+  }
+  RS->ORE.emit([&] {
+    return buildRemovedRemark(C, Cmp, IsCheck, Facts, FactTexts, RS->DT);
+  });
+}
+
 static bool checkAndReplaceCondition(
     CmpPredicate Pred, Value *A, Value *B, Instruction *CheckInst,
     ConstraintInfo &Info, unsigned NumIn, unsigned NumOut,
@@ -3175,6 +3277,7 @@ static bool checkAndReplaceCondition(
   auto ReplaceCmpWithConstant = [&](Instruction *CheckInst, bool IsTrue) {
     generateReproducer(CheckInst, ICmpInst::isSigned(Pred), ReproducerModule,
                        ReproducerCondStack, Info, DT);
+    remarkCondRemoved(RS, Entry, Pred, A, B, CheckInst, IsTrue, Info);
     Constant *ConstantC = ConstantInt::getBool(
         CmpInst::makeCmpResultType(CheckInst->getType()), IsTrue);
     bool Changed = CheckInst->replaceUsesWithIf(ConstantC, [&](Use &U) {
