@@ -16,6 +16,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
@@ -62,6 +63,9 @@ using PredValueInfoTy = SmallVector<std::pair<Constant *, BasicBlock *>, 8>;
 // to find.
 enum ConstantPreference { WantInteger, WantBlockAddress };
 
+/// The block duplications JumpThreading refuses when they cost too much.
+enum class Duplication { ThreadEdge, ThreadTwoBlocks, CopyBranch, MoveGuard };
+
 } // end namespace jumpthreading
 
 /// This pass performs 'jump threading', which looks at blocks that have
@@ -106,6 +110,11 @@ class JumpThreadingPass : public OptionalPassInfoMixin<JumpThreadingPass> {
 
   unsigned BBDupThreshold;
   unsigned DefaultBBDupThreshold;
+
+  /// The duplications refused since the pass last changed the function, each
+  /// with the instruction its missed remark is attached to.
+  SmallSetVector<std::pair<jumpthreading::Duplication, Instruction *>, 4>
+      MissedDuplications;
 
 public:
   LLVM_ABI JumpThreadingPass(int T = -1);
@@ -182,6 +191,16 @@ public:
                             CondBrInst *BI);
 
 private:
+  /// Given \p D, a duplication refused at \p Anchor, notes it for a missed
+  /// remark if remarks are enabled.
+  ///
+  /// \returns false, so a duplication that gives up can return this call.
+  bool noteMissedDuplication(jumpthreading::Duplication D, Instruction *Anchor);
+
+  /// Emits a missed remark for each of MissedDuplications whose refusal has
+  /// one reason a programmer can change, then forgets them.
+  void emitMissedDuplications();
+
   BasicBlock *splitBlockPreds(BasicBlock *BB, ArrayRef<BasicBlock *> Preds,
                               const char *Suffix);
   void updateBlockFreqAndEdgeWeight(BasicBlock *PredBB, BasicBlock *BB,

@@ -321,6 +321,8 @@ bool JumpThreadingPass::runImpl(Function &F_, FunctionAnalysisManager *FAM_,
   bool Changed;
   do {
     Changed = false;
+    // Only the duplications refused by a sweep that changes nothing are final.
+    MissedDuplications.clear();
     for (auto &BB : *F) {
       if (Unreachable.count(&BB))
         continue;
@@ -366,6 +368,7 @@ bool JumpThreadingPass::runImpl(Function &F_, FunctionAnalysisManager *FAM_,
     }
     EverChanged |= Changed;
   } while (Changed);
+  emitMissedDuplications();
 
   // Jump threading may have introduced redundant debug values into F which
   // should be removed.
@@ -538,6 +541,151 @@ static unsigned getJumpThreadDuplicationCost(const ScalarOptions &Opts,
   }
 
   return Size > Bonus ? Size - Bonus : 0;
+}
+
+namespace {
+/// What duplicating part of one or more blocks would take, with no limits.
+struct DuplicationNeeds {
+  /// The cost, counting each instruction that cannot be duplicated as if it
+  /// could.
+  unsigned Cost = 0;
+  /// The most PHI nodes in one of the blocks.
+  unsigned MaxPHIs = 0;
+  /// The instructions that cannot be duplicated.
+  SmallVector<const Instruction *, 1> Blockers;
+};
+
+/// The limits a duplication is held to.
+struct DuplicationLimits {
+  /// The most a duplication may cost.
+  unsigned Threshold;
+  /// Whether Threshold is the default for a function marked minsize.
+  bool ThresholdFromMinSize;
+  /// The most PHI nodes a duplicated block may have.
+  unsigned PHIThreshold;
+};
+} // namespace
+
+/// Given \p BB and \p StopAt, adds to \p Needs what duplicating \p BB up to
+/// \p StopAt takes, as getJumpThreadDuplicationCost counts it.
+static void addDuplicationNeeds(DuplicationNeeds &Needs,
+                                const TargetTransformInfo *TTI, BasicBlock *BB,
+                                Instruction *StopAt) {
+  Needs.MaxPHIs =
+      std::max(Needs.MaxPHIs, static_cast<unsigned>(range_size(BB->phis())));
+  unsigned Size = 0;
+  for (const Instruction &I :
+       make_range(BB->getFirstNonPHIIt(), StopAt->getIterator())) {
+    if (getDuplicationBlocker(I, BB) != DuplicationBlocker::None)
+      Needs.Blockers.push_back(&I);
+    Size += getInstructionDuplicationCost(TTI, I);
+  }
+  unsigned Bonus = getDuplicationBonus(StopAt);
+  Needs.Cost += Size > Bonus ? Size - Bonus : 0;
+}
+
+/// Given \p I, the instruction a decision is about, \returns the instruction
+/// its remark is attached to.
+///
+/// If \p I is a branch or a switch whose condition is computed in the same
+/// block, on the same source line, that is the condition, whose column says
+/// which check on the line the remark is about. Otherwise it is \p I.
+static const Instruction *getRemarkAnchor(const Instruction *I) {
+  Value *Cond = nullptr;
+  if (const auto *BI = dyn_cast<CondBrInst>(I))
+    Cond = BI->getCondition();
+  else if (const auto *SI = dyn_cast<SwitchInst>(I))
+    Cond = SI->getCondition();
+  const auto *CondI = dyn_cast_or_null<Instruction>(Cond);
+  if (!CondI || CondI->getParent() != I->getParent())
+    return I;
+  const DILocation *CondLoc = CondI->getDebugLoc();
+  const DILocation *Loc = I->getDebugLoc();
+  bool SameLine = CondLoc && Loc && CondLoc->getFile() == Loc->getFile() &&
+                  CondLoc->getLine() == Loc->getLine() &&
+                  CondLoc->getInlinedAt() == Loc->getInlinedAt();
+  return SameLine ? CondI : I;
+}
+
+/// \returns what the duplication \p D would have done to the code, as the
+/// start of its missed remark.
+static StringRef describeDuplication(Duplication D) {
+  switch (D) {
+  case Duplication::ThreadEdge:
+  case Duplication::ThreadTwoBlocks:
+    return "branch not threaded";
+  case Duplication::CopyBranch:
+    return "branch not copied into its predecessor";
+  case Duplication::MoveGuard:
+    return "guard not removed from a path that implies it";
+  }
+  llvm_unreachable("unknown duplication");
+}
+
+/// Given \p D, a duplication refused at \p Anchor, emits a missed remark that
+/// the code it would copy costs \p Cost, more than the threshold in \p Limits.
+static void remarkDuplicationCost(OptimizationRemarkEmitter &ORE, Duplication D,
+                                  const Instruction *Anchor, unsigned Cost,
+                                  const DuplicationLimits &Limits) {
+  ORE.emit([&] {
+    return OptimizationRemarkMissed(DEBUG_TYPE, "DuplicationCost", Anchor)
+           << describeDuplication(D)
+           << ": too costly to copy (Cost=" << ore::NV("Cost", Cost)
+           << ", Threshold=" << ore::NV("Threshold", Limits.Threshold)
+           << "); -jump-threading-threshold=" << ore::NV("Needed", Cost)
+           << " would allow it" << ore::setExtraArgs()
+           << (Limits.ThresholdFromMinSize
+                   ? "; cost is about 1 per instruction, 4 per call; the "
+                     "threshold is the default for minsize functions"
+                   : "; cost is about 1 per instruction, 4 per call");
+  });
+}
+
+/// Given \p D, a duplication refused at \p Anchor that would take \p Needs,
+/// emits a missed remark if the only reason it was refused is its cost over
+/// \p Limits.
+static void remarkMissedDuplication(OptimizationRemarkEmitter &ORE,
+                                    Duplication D, const Instruction *Anchor,
+                                    const DuplicationNeeds &Needs,
+                                    const DuplicationLimits &Limits) {
+  bool OverCost = Needs.Cost > Limits.Threshold;
+  bool OverPHIs = Needs.MaxPHIs > Limits.PHIThreshold;
+  size_t NumReasons = OverCost + OverPHIs + Needs.Blockers.size();
+  assert(NumReasons && "a refused duplication has no reason");
+  // Each reason has its own fix; with more than one, no fix is enough alone.
+  if (NumReasons == 1 && OverCost)
+    remarkDuplicationCost(ORE, D, Anchor, Needs.Cost, Limits);
+}
+
+bool JumpThreadingPass::noteMissedDuplication(Duplication D,
+                                              Instruction *Anchor) {
+  if (ORE)
+    MissedDuplications.insert({D, Anchor});
+  return false;
+}
+
+void JumpThreadingPass::emitMissedDuplications() {
+  DuplicationLimits Limits{BBDupThreshold,
+                           !Opts->jump_threading_threshold && F->hasMinSize(),
+                           Opts->jump_threading_phi_threshold};
+  for (auto [D, Anchor] : MissedDuplications) {
+    // Copying a branch whose threading was refused costs the same, so the
+    // threading remark covers it.
+    if (D == Duplication::CopyBranch &&
+        MissedDuplications.contains({Duplication::ThreadEdge, Anchor}))
+      continue;
+    BasicBlock *BB = Anchor->getParent();
+    DuplicationNeeds Needs;
+    if (D == Duplication::ThreadTwoBlocks) {
+      BasicBlock *PredBB = BB->getSinglePredecessor();
+      addDuplicationNeeds(Needs, TTI, PredBB, PredBB->getTerminator());
+    }
+    Instruction *StopAt = D == Duplication::MoveGuard ? Anchor->getNextNode()
+                                                      : BB->getTerminator();
+    addDuplicationNeeds(Needs, TTI, BB, StopAt);
+    remarkMissedDuplication(*ORE, D, getRemarkAnchor(Anchor), Needs, Limits);
+  }
+  MissedDuplications.clear();
 }
 
 /// findLoopHeaders - We do not want jump threading to turn proper loop
@@ -2326,7 +2474,8 @@ bool JumpThreadingPass::maybethreadThroughTwoBasicBlocks(BasicBlock *BB,
     LLVM_DEBUG(dbgs() << "  Not threading BB '" << BB->getName()
                       << "' - Cost is too high: " << PredBBCost
                       << " for PredBB, " << BBCost << "for BB\n");
-    return false;
+    return noteMissedDuplication(Duplication::ThreadTwoBlocks,
+                                 BB->getTerminator());
   }
 
   // Now we are ready to duplicate PredBB.
@@ -2439,7 +2588,7 @@ bool JumpThreadingPass::tryThreadEdge(
   if (JumpThreadCost > BBDupThreshold) {
     LLVM_DEBUG(dbgs() << "  Not threading BB '" << BB->getName()
                       << "' - Cost is too high: " << JumpThreadCost << "\n");
-    return false;
+    return noteMissedDuplication(Duplication::ThreadEdge, BB->getTerminator());
   }
 
   threadEdge(BB, PredBBs, SuccBB);
@@ -2713,7 +2862,7 @@ bool JumpThreadingPass::duplicateCondBranchOnPHIIntoPred(
   if (DuplicationCost > BBDupThreshold) {
     LLVM_DEBUG(dbgs() << "  Not duplicating BB '" << BB->getName()
                       << "' - Cost is too high: " << DuplicationCost << "\n");
-    return false;
+    return noteMissedDuplication(Duplication::CopyBranch, BB->getTerminator());
   }
 
   // And finally, do it!  Start by factoring the predecessors if needed.
@@ -3236,7 +3385,7 @@ bool JumpThreadingPass::threadGuard(BasicBlock *BB, IntrinsicInst *Guard,
   unsigned Cost =
       getJumpThreadDuplicationCost(*Opts, TTI, BB, AfterGuard, BBDupThreshold);
   if (Cost > BBDupThreshold)
-    return false;
+    return noteMissedDuplication(Duplication::MoveGuard, Guard);
   // Duplicate all instructions before the guard and the guard itself to the
   // branch where implication is not proved.
   BasicBlock *GuardedBlock = DuplicateInstructionsInSplitBetween(
