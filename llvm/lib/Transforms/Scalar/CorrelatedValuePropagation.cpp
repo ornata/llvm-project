@@ -248,7 +248,9 @@ static void appendInlinedFrom(RemarkT &R, const Instruction *I) {
 
 /// Given \p R, a remark about \p I, appends the location of \p I, and the name
 /// of the function it is in if appendInlinedFrom shortened it, if \p I comes
-/// from inlined code, as the remark is reported at the call site.
+/// from inlined code, as the remark is reported at the call site. If no
+/// location in inlined code has a line, as in code the compiler generated,
+/// the location is left out.
 template <typename RemarkT>
 static void appendInlinedLoc(RemarkT &R, const Instruction *I) {
   const DILocation *Inlined = getOutermostInlinedLoc(I);
@@ -257,7 +259,12 @@ static void appendInlinedLoc(RemarkT &R, const Instruction *I) {
   StringRef Name = Inlined->getScope()->getSubprogram()->getName();
   if (getShortName(Name) != Name)
     R << ore::NV("InlinedName", Name);
-  R << ore::NV("InlinedLoc", I->getDebugLoc());
+  for (const DILocation *Loc = I->getDebugLoc().get(); Loc->getInlinedAt();
+       Loc = Loc->getInlinedAt())
+    if (Loc->getLine()) {
+      R << ore::NV("InlinedLoc", I->getDebugLoc());
+      return;
+    }
 }
 
 /// \returns true if \p DVR says that its variable holds \p V unchanged, in the

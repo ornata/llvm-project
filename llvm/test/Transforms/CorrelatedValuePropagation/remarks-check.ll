@@ -20,6 +20,7 @@
 ; REMARK: remark: <unknown>:0:0: run-time check not removed: divisor is between 0 and 999; passes if it is not 0
 ; REMARK: remark: <unknown>:0:0: run-time check not removed: value is between -1 and 2; passes if it is at least 0
 ; REMARK: remark: num.rs:4259:13: run-time check not removed: value is between 2 and 99; passes if it is not 2
+; REMARK: remark: num.rs:45:20: run-time check not removed: value is between 1 and 43 (inlined from 'subscript.get'); passes if it is at most 42
 
 ; YAML-LABEL: Name: CheckNotRemoved
 ; YAML-NEXT:  DebugLoc: { File: num.rs, Line: 489, Column: 25 }
@@ -41,6 +42,10 @@
 ; YAML:       - KnownMin: '-1'
 ; YAML:       - KnownMax: '2'
 ; YAML:       - NeededMin: '0'
+; YAML:       DebugLoc: { File: num.rs, Line: 45, Column: 20 }
+; YAML-NEXT:  Function: line_zero_inlined
+; YAML:       - Inlined: subscript.get
+; YAML-NOT:   InlinedLoc
 
 declare void @panic_bounds_check(i64, i64) cold noreturn
 declare void @llvm.trap() noreturn
@@ -255,6 +260,21 @@ panic:
   unreachable
 }
 
+; Swift's inlined subscript has no source lines: the remark names the function
+; and stays at the call site, without a location inside it.
+define void @line_zero_inlined(i64 range(i64 1, 44) %i) !dbg !34 {
+entry:
+  %in.bounds = icmp ult i64 %i, 43, !dbg !37
+  br i1 %in.bounds, label %ok, label %trap
+
+ok:
+  ret void
+
+trap:
+  call void @llvm.trap()
+  unreachable
+}
+
 !llvm.dbg.cu = !{!0}
 !llvm.module.flags = !{!2}
 
@@ -271,3 +291,10 @@ panic:
 !21 = !DILocalVariable(name: "argc", arg: 1, scope: !20, file: !1, line: 4250, type: !4)
 !22 = !DILocation(line: 4250, column: 1, scope: !20)
 !23 = !DILocation(line: 4259, column: 13, scope: !20)
+!30 = !DIFile(filename: "<compiler-generated>", directory: "")
+!31 = distinct !DISubprogram(name: "checkSubscript", scope: !30, file: !30, type: !3, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !0)
+!32 = distinct !DISubprogram(name: "subscript.get", scope: !30, file: !30, type: !3, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !0)
+!34 = distinct !DISubprogram(name: "get_item", scope: !1, file: !1, line: 40, type: !3, scopeLine: 40, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !0)
+!35 = !DILocation(line: 45, column: 20, scope: !34)
+!36 = !DILocation(line: 0, scope: !32, inlinedAt: !35)
+!37 = !DILocation(line: 0, scope: !31, inlinedAt: !36)
