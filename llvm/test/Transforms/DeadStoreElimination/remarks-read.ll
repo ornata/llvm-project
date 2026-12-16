@@ -26,7 +26,8 @@
 ; YAML-NEXT:    - String: ' not removed: '
 ; YAML-NEXT:    - String: 'call to '''
 ; YAML-NEXT:    - Callee: unrelated
-; YAML-NEXT:    - String: ''' may read it'
+; YAML-NEXT:    - String: ''' '
+; YAML-NEXT:    - String: may read it
 ; YAML-NEXT:    - OverwriteLoc: 'read.c:12:6'
 ; YAML-NEXT:      DebugLoc: { File: read.c, Line: 12, Column: 6 }
 ; YAML-NEXT:    - CallLoc: 'read.c:11:3'

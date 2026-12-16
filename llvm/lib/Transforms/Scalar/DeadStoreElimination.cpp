@@ -1064,6 +1064,10 @@ struct DSEState {
   /// not reading memory.
   const Instruction *IgnoredReader = nullptr;
 
+  /// While a walk is replayed for a remark, a call that the walk takes as
+  /// not throwing.
+  const Instruction *IgnoredThrower = nullptr;
+
   /// A write that DSE did not remove, for a remark.
   struct KeptWrite {
     StopKind Kind;
@@ -1677,7 +1681,8 @@ bool DSEState::isWalkReadClobber(const MemoryLocation &DefLoc,
 }
 
 bool DSEState::isUnwindBarrier(Instruction *I, const Value *KillingUndObj) {
-  if (!I->mayThrow() || isInvisibleToCallerOnUnwind(KillingUndObj))
+  if (I == IgnoredThrower || !I->mayThrow() ||
+      isInvisibleToCallerOnUnwind(KillingUndObj))
     return false;
   LastStop.Kind = StopKind::Throw;
   LastStop.Call = I;
@@ -2937,19 +2942,22 @@ bool DSEState::isUnpassedObjectWrite(Instruction *WriteI,
 
 void DSEState::noteKeptWrite(const MemoryLocationWrapper &Killer,
                              MemoryAccess *Start, WalkLimits Limits) {
-  if (!ORE || LastStop.Kind != StopKind::Read ||
-      !callsDeclaredFunction(LastStop.Call) ||
-      isMemTerminatorInst(Killer.DefInst))
-    return;
+  StopKind Kind = LastStop.Kind;
   Instruction *Call = LastStop.Call;
-  IgnoredReader = Call;
+  if (!ORE || (Kind != StopKind::Read && Kind != StopKind::Throw) ||
+      !callsDeclaredFunction(Call) || isMemTerminatorInst(Killer.DefInst))
+    return;
+  const Instruction *&Ignored =
+      Kind == StopKind::Read ? IgnoredReader : IgnoredThrower;
+  Ignored = Call;
   MemoryAccess *Write = replayWalk(Killer, Start, Limits);
-  IgnoredReader = nullptr;
+  Ignored = nullptr;
   if (!Write)
     return;
   Instruction *WriteI = cast<MemoryDef>(Write)->getMemoryInst();
-  if (isUnpassedObjectWrite(WriteI, cast<CallBase>(Call)))
-    KeptWrites.push_back({StopKind::Read, WriteI, Killer.DefInst, Call});
+  if (Kind == StopKind::Throw ||
+      isUnpassedObjectWrite(WriteI, cast<CallBase>(Call)))
+    KeptWrites.push_back({Kind, WriteI, Killer.DefInst, Call});
 }
 
 /// \returns a remark of type \p RemarkT named \p Name about \p I. If \p I comes
@@ -3118,11 +3126,13 @@ void DSEState::emitKeptWrites() {
       continue;
     const Value *UO = getUnderlyingObject(getLocForWrite(WriteI)->Ptr);
     ORE->emit([&] {
-      auto R = makeRemark<OptimizationRemarkMissed>("WriteReadByCall", WriteI);
+      bool IsRead = K.Kind == StopKind::Read;
+      auto R = makeRemark<OptimizationRemarkMissed>(
+          IsRead ? "WriteReadByCall" : "WriteVisibleOnThrow", WriteI);
       appendKeptWrite(R, getObjectName(UO, WriteI, DT),
                       !isa<AllocaInst, GlobalVariable>(UO));
-      R << "call to '" << ore::NV("Callee", getCalleeName(CB))
-        << "' may read it";
+      R << "call to '" << ore::NV("Callee", getCalleeName(CB)) << "' "
+        << (IsRead ? "may read it" : "may throw or panic");
       appendInlinedFrom(R, WriteI);
       R << ore::setExtraArgs();
       appendLocation(R, "OverwriteLoc", KillerI->getDebugLoc());
