@@ -30,6 +30,7 @@
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/MemorySSAUpdater.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
@@ -234,6 +235,62 @@ STATISTIC(NumInvokes,
           "Number of invokes with empty resume blocks simplified into calls");
 STATISTIC(NumInvokesMerged, "Number of invokes that were merged together");
 STATISTIC(NumInvokeSetsFormed, "Number of invoke sets that were formed");
+
+/// Given \p ORE and \p Build, a callable returning a remark, emits that remark
+/// if \p ORE is set and the remark is enabled.
+template <typename RemarkBuilder>
+static void emitRemark(OptimizationRemarkEmitter *ORE, RemarkBuilder Build) {
+  if (ORE)
+    ORE->emit(Build);
+}
+
+/// Given \p ORE and \p Build, a callable returning an
+/// OptimizationRemarkMissed, emits that remark if \p ORE is set and the remark
+/// is enabled.
+///
+/// \returns false, so a fold that gives up can return this call.
+template <typename RemarkBuilder>
+static bool missedFold(OptimizationRemarkEmitter *ORE, RemarkBuilder Build) {
+  emitRemark(ORE, Build);
+  return false;
+}
+
+/// Given \p Options, \returns the emitter for missed-fold remarks: null except
+/// in the sweep that reports them.
+static OptimizationRemarkEmitter *
+missedFoldEmitter(const SimplifyCFGOptions &Options) {
+  return Options.ReportMissedFolds ? Options.ORE : nullptr;
+}
+
+/// Given \p ORE and \p I, an instruction that is not safe to speculate, emits a
+/// missed remark if \p I is a load that may be speculated but whose pointer is
+/// not known to be dereferenceable and aligned, and the pointer is a constant
+/// offset from an argument, a call result, or a load, which can carry those
+/// facts.
+///
+/// \returns false, so a fold that gives up can return this call.
+static bool remarkNotSpeculatable(OptimizationRemarkEmitter *ORE,
+                                  const Instruction *I) {
+  const auto *LI = dyn_cast<LoadInst>(I);
+  if (!ORE || !LI || mustSuppressSpeculation(*LI))
+    return false;
+  const DataLayout &DL = LI->getDataLayout();
+  APInt Offset(DL.getIndexTypeSizeInBits(LI->getPointerOperandType()), 0);
+  const Value *Base =
+      LI->getPointerOperand()->stripAndAccumulateConstantOffsets(
+          DL, Offset, /*AllowNonInbounds=*/true);
+  if (!isa<Argument, CallBase, LoadInst>(Base))
+    return false;
+  return missedFold(ORE, [&] {
+    return OptimizationRemarkMissed(DEBUG_TYPE, "NotSpeculatable", LI)
+           << "load not speculated: pointer not known to be dereferenceable "
+              "and aligned"
+           << ore::setExtraArgs()
+           << "; the pointer is a constant offset from an argument, a call "
+              "result or a load, so an attribute or metadata there can "
+              "supply the facts";
+  });
+}
 
 namespace {
 
@@ -3145,6 +3202,88 @@ static bool validateAndCostRequiredSelects(BasicBlock *BB, BasicBlock *ThenBB,
   return HaveRewritablePHIs;
 }
 
+/// \returns true if \p I uses a value that \p BB defines without side effects
+/// and that only \p ThenBB uses.
+static bool usesValueOnlyUsedInThen(const Instruction &I, const BasicBlock *BB,
+                                    const BasicBlock *ThenBB) {
+  return any_of(I.operands(), [&](const Value *Op) {
+    const auto *OpI = dyn_cast<Instruction>(Op);
+    return OpI && OpI->getParent() == BB && !OpI->mayHaveSideEffects() &&
+           all_of(OpI->users(), [&](const User *U) {
+             return cast<Instruction>(U)->getParent() == ThenBB;
+           });
+  });
+}
+
+/// Given \p ORE and the "if" that speculativelyExecuteBB tries to flatten, from
+/// \p BB through \p ThenBB to \p EndBB, \returns the emitter for its missed
+/// remarks, or null when its own reasons are not the whole story:
+///
+/// If \p EndBB starts with a two-entry PHI node, foldTwoEntryPHINode also tries
+/// the same "if" and reports why it stays.
+///
+/// If \p ThenBB holds more than one instruction, or its instruction uses a
+/// value from \p BB that only \p ThenBB uses, the limit of one speculated
+/// instruction rejects the "if" whatever the cost or safety of each.
+static OptimizationRemarkEmitter *
+speculationRemarkEmitter(OptimizationRemarkEmitter *ORE, BasicBlock *BB,
+                         BasicBlock *ThenBB, BasicBlock *EndBB) {
+  if (!ORE)
+    return nullptr;
+  auto *PN = dyn_cast<PHINode>(EndBB->begin());
+  if (PN && PN->getNumIncomingValues() == 2)
+    return nullptr;
+  auto Candidates = make_filter_range(drop_end(*ThenBB), [](Instruction &I) {
+    return !isa<PseudoProbeInst>(I);
+  });
+  if (range_size(Candidates) > 1 || any_of(Candidates, [&](Instruction &I) {
+        return usesValueOnlyUsedInThen(I, BB, ThenBB);
+      }))
+    return nullptr;
+  return ORE;
+}
+
+/// Given \p ORE and \p I, an instruction whose speculation cost is over
+/// \p Budget, emits a missed remark with the cost and the budget, unless the
+/// target has no valid cost for \p I.
+///
+/// \returns false, so a fold that gives up can return this call.
+static bool remarkSpeculationCost(OptimizationRemarkEmitter *ORE,
+                                  const Instruction *I,
+                                  const TargetTransformInfo &TTI,
+                                  InstructionCost Budget) {
+  if (!ORE)
+    return false;
+  InstructionCost Cost = computeSpeculationCost(I, TTI);
+  if (!Cost.isValid())
+    return false;
+  return missedFold(ORE, [&] {
+    return OptimizationRemarkMissed(DEBUG_TYPE, "SpeculationCost", I)
+           << ore::NV("Inst", I) << " not speculated: cost exceeds "
+           << "-phi-node-folding-threshold (Cost=" << ore::NV("Cost", Cost)
+           << ", Threshold=" << ore::NV("Threshold", Budget) << ")";
+  });
+}
+
+/// Given \p ORE and \p BI, the branch of an "if" whose selects would cost
+/// \p Cost, over \p Budget, emits a missed remark with both, unless the target
+/// has no valid cost for the selects.
+///
+/// \returns false, so a fold that gives up can return this call.
+static bool remarkSelectCost(OptimizationRemarkEmitter *ORE,
+                             const Instruction *BI, InstructionCost Cost,
+                             InstructionCost Budget) {
+  if (!Cost.isValid())
+    return false;
+  return missedFold(ORE, [&] {
+    return OptimizationRemarkMissed(DEBUG_TYPE, "SelectCost", BI)
+           << "block not speculated: selects for its PHIs exceed "
+              "-phi-node-folding-threshold (Cost="
+           << ore::NV("Cost", Cost) << ", Budget=" << ore::NV("Budget", Budget)
+           << ")";
+  });
+}
+
 static bool isProfitableToSpeculate(const CondBrInst *BI,
                                     std::optional<bool> Invert,
                                     const TargetTransformInfo &TTI) {
@@ -3211,6 +3350,8 @@ bool SimplifyCFGOpt::speculativelyExecuteBB(CondBrInst *BI,
 
   BasicBlock *BB = BI->getParent();
   BasicBlock *EndBB = ThenBB->getTerminator()->getSuccessor(0);
+  OptimizationRemarkEmitter *ORE =
+      speculationRemarkEmitter(missedFoldEmitter(Options), BB, ThenBB, EndBB);
   InstructionCost Budget =
       PHINodeFoldingThreshold * TargetTransformInfo::TCC_Basic;
 
@@ -3281,11 +3422,11 @@ bool SimplifyCFGOpt::speculativelyExecuteBB(CondBrInst *BI,
         !(HoistCondStores && !SpeculatedStoreValue &&
           (SpeculatedStoreValue = isSafeToSpeculateStore(&I, BB, ThenBB, EndBB,
                                                          PreviousStoreAccess))))
-      return false;
+      return remarkNotSpeculatable(ORE, &I);
     if (!IsSafeCheapLoadStore && !SpeculatedStoreValue &&
         computeSpeculationCost(&I, TTI) >
             PHINodeFoldingThreshold * TargetTransformInfo::TCC_Basic)
-      return false;
+      return remarkSpeculationCost(ORE, &I, TTI, Budget);
 
     // Store the store speculation candidate.
     if (!SpeculatedStore && SpeculatedStoreValue)
@@ -3320,8 +3461,10 @@ bool SimplifyCFGOpt::speculativelyExecuteBB(CondBrInst *BI,
   InstructionCost Cost = 0;
   Convert |= validateAndCostRequiredSelects(BB, ThenBB, EndBB,
                                             SpeculatedInstructions, Cost, TTI);
-  if (!Convert || Cost > Budget)
+  if (!Convert)
     return false;
+  if (Cost > Budget)
+    return remarkSelectCost(ORE, BI, Cost, Budget);
 
   // If we get here, we can hoist the instruction and if-convert.
   LLVM_DEBUG(dbgs() << "SPECULATIVELY EXECUTING BB" << *ThenBB << "\n";);
@@ -3821,11 +3964,153 @@ bool SimplifyCFGOpt::foldCondBranchOnValueKnownInPredecessor(CondBrInst *BI) {
   return EverChanged;
 }
 
+/// \returns true if \p I, in one of the blocks \p IfBlocks of an "if" that
+/// \p DomBI branches into, is safe to speculate before \p DomBI and used only
+/// by those blocks or by the PHI nodes of \p BB, its merge block.
+static bool wouldHoistIntoMerge(const Instruction &I, const BasicBlock *BB,
+                                ArrayRef<BasicBlock *> IfBlocks,
+                                const Instruction *DomBI, AssumptionCache *AC) {
+  return isSafeToSpeculativelyExecute(&I, DomBI, AC) &&
+         all_of(I.users(), [&](const User *U) {
+           const auto *UI = cast<Instruction>(U);
+           return is_contained(IfBlocks, UI->getParent()) ||
+                  (isa<PHINode>(UI) && UI->getParent() == BB);
+         });
+}
+
+/// Given \p ORE and why dominatesMergePoint rejected an operand of a two-entry
+/// PHI node in \p BB, the merge block of an "if" through \p IfBlocks that
+/// \p DomBI branches into, \returns the emitter for that rejection's remark:
+/// null unless foldTwoEntryPHINode's later checks would let the fold through,
+/// so the rejection is all that stops it.
+///
+/// They would if no PHI node in \p BB is an i1, no block in \p IfBlocks has its
+/// address taken, and every other instruction there is safe to speculate and
+/// used only by those blocks or by the PHI nodes in \p BB.
+static OptimizationRemarkEmitter *
+rejectionRemarkEmitter(OptimizationRemarkEmitter *ORE,
+                       const MergePointRejection &Rejection,
+                       const BasicBlock *BB, ArrayRef<BasicBlock *> IfBlocks,
+                       const Instruction *DomBI, AssumptionCache *AC) {
+  if (!ORE || any_of(BB->phis(), [](const PHINode &PN) {
+        return PN.getType()->isIntegerTy(1);
+      }))
+    return nullptr;
+  bool OthersHoist = all_of(IfBlocks, [&](const BasicBlock *IfBlock) {
+    return !IfBlock->hasAddressTaken() &&
+           all_of(drop_end(*IfBlock), [&](const Instruction &I) {
+             return &I == Rejection.Inst || isa<PseudoProbeInst>(I) ||
+                    wouldHoistIntoMerge(I, BB, IfBlocks, DomBI, AC);
+           });
+  });
+  return OthersHoist ? ORE : nullptr;
+}
+
+/// \returns true if dominatesMergePoint accepts both operands of every PHI
+/// node in \p BB, the merge block of an "if" that \p DomBI branches on, with
+/// \p Budget for all of them together. PHI nodes that simplify are skipped, as
+/// foldTwoEntryPHINode removes them.
+static bool mergePointsFitBudget(BasicBlock *BB, Instruction *DomBI,
+                                 InstructionCost Budget,
+                                 const TargetTransformInfo &TTI,
+                                 AssumptionCache *AC, const DataLayout &DL) {
+  SmallPtrSet<Instruction *, 4> AggressiveInsts;
+  SmallPtrSet<Instruction *, 2> ZeroCostInstructions;
+  MergePointRejection Rejection;
+  InstructionCost Cost = 0;
+  auto Accepts = [&](Value *V) {
+    return dominatesMergePoint(V, BB, DomBI, AggressiveInsts, Cost, Budget, TTI,
+                               AC, ZeroCostInstructions, Rejection);
+  };
+  return all_of(BB->phis(), [&](PHINode &PN) {
+    return simplifyInstruction(&PN, {DL, &PN}) ||
+           (Accepts(PN.getIncomingValue(0)) && Accepts(PN.getIncomingValue(1)));
+  });
+}
+
+/// Given \p BB, the merge block of an "if" that \p DomBI branches on, whose
+/// operands do not fit \p Budget, \returns the smallest budget they fit, or
+/// none if no budget up to 64 times \p Budget would do.
+static std::optional<int64_t> budgetToFold(BasicBlock *BB, Instruction *DomBI,
+                                           InstructionCost Budget,
+                                           const TargetTransformInfo &TTI,
+                                           AssumptionCache *AC,
+                                           const DataLayout &DL) {
+  auto Fits = [&](int64_t B) {
+    return mergePointsFitBudget(BB, DomBI, B, TTI, AC, DL);
+  };
+  int64_t Low = Budget.getValue();
+  int64_t Limit = 64 * std::max<int64_t>(Low, 1);
+  int64_t High = Low;
+  do {
+    High = 2 * High + 1;
+    if (High > Limit)
+      return std::nullopt;
+  } while (!Fits(High));
+  // Low does not fit and High does; a larger budget never rejects more.
+  while (High - Low > 1) {
+    int64_t Mid = Low + (High - Low) / 2;
+    (Fits(Mid) ? High : Low) = Mid;
+  }
+  return High;
+}
+
+/// Given \p ORE and why dominatesMergePoint rejected an operand of a two-entry
+/// PHI node of the "if" that \p DomBI branches on, emits a missed remark naming
+/// the reason. \p Budget is the budget the operand was held to, which
+/// \p HasMispredictPenalty says includes the branch's mispredict penalty, and
+/// \p NeededBudget computes the smallest budget that would let the fold
+/// through, if one exists. A budget remark is attached to \p DomBI, since the
+/// operand that runs out of budget changes with the budget; it names that
+/// operand as an argument, which carries the operand's location.
+static void remarkRejectedMergePoint(
+    OptimizationRemarkEmitter *ORE, const MergePointRejection &Rejection,
+    const Instruction *DomBI, InstructionCost Budget, bool HasMispredictPenalty,
+    function_ref<std::optional<int64_t>()> NeededBudget) {
+  switch (Rejection.Why) {
+  case MergePointRejection::Reason::InMergeBlock:
+  case MergePointRejection::Reason::DepthLimit:
+    // Only the IR's shape decides these: the merge block itself defines the
+    // operand, or the operands form a deep chain of zero-cost instructions.
+    return;
+  case MergePointRejection::Reason::NotSpeculatable:
+    remarkNotSpeculatable(ORE, Rejection.Inst);
+    return;
+  case MergePointRejection::Reason::OverBudget: {
+    std::optional<int64_t> Needed = ORE ? NeededBudget() : std::nullopt;
+    if (!Needed)
+      return;
+    emitRemark(ORE, [&] {
+      OptimizationRemarkMissed R(DEBUG_TYPE, "TwoEntryPHICost", DomBI);
+      // The flag value that gives a budget of Needed, less the penalty.
+      int64_t Penalty =
+          Budget.getValue() - int64_t(TwoEntryPHINodeFoldingThreshold) *
+                                  TargetTransformInfo::TCC_Basic;
+      int64_t Flag = (*Needed - Penalty + TargetTransformInfo::TCC_Basic - 1) /
+                     TargetTransformInfo::TCC_Basic;
+      R << "if not folded into selects: cost exceeds budget (Needed="
+        << ore::NV("Needed", *Needed)
+        << ", Budget=" << ore::NV("Budget", Budget)
+        << "); -two-entry-phi-node-folding-threshold="
+        << ore::NV("Threshold", Flag) << " would allow it"
+        << ore::setExtraArgs() << "; the budget ran out at "
+        << ore::NV("Inst", Rejection.Inst);
+      if (HasMispredictPenalty)
+        R << ", and the budget includes the branch's mispredict penalty";
+      return R;
+    });
+    return;
+  }
+  }
+  llvm_unreachable("unknown MergePointRejection reason");
+}
+
 /// Given a BB that starts with the specified two-entry PHI node,
 /// see if we can eliminate it.
 static bool foldTwoEntryPHINode(PHINode *PN, const TargetTransformInfo &TTI,
                                 AssumptionCache *AC, const DataLayout &DL,
-                                bool SpeculateUnpredictables) {
+                                bool SpeculateUnpredictables,
+                                OptimizationRemarkEmitter *MissedORE) {
   // Ok, this is a two entry PHI node.  Check to see if this is a simple "if
   // statement", which has a very simple dominance structure.  Basically, we
   // are trying to find the condition that is being branched on, which
@@ -3903,7 +4188,8 @@ static bool foldTwoEntryPHINode(PHINode *PN, const TargetTransformInfo &TTI,
   InstructionCost Cost = 0;
   InstructionCost Budget =
       TwoEntryPHINodeFoldingThreshold * TargetTransformInfo::TCC_Basic;
-  if (SpeculateUnpredictables && IsUnpredictable)
+  bool HasMispredictPenalty = SpeculateUnpredictables && IsUnpredictable;
+  if (HasMispredictPenalty)
     Budget += TTI.getBranchMispredictPenalty();
 
   bool Changed = false;
@@ -3921,8 +4207,13 @@ static bool foldTwoEntryPHINode(PHINode *PN, const TargetTransformInfo &TTI,
                              ZeroCostInstructions, Rejection) ||
         !dominatesMergePoint(PN->getIncomingValue(1), BB, DomBI,
                              AggressiveInsts, Cost, Budget, TTI, AC,
-                             ZeroCostInstructions, Rejection))
+                             ZeroCostInstructions, Rejection)) {
+      remarkRejectedMergePoint(
+          rejectionRemarkEmitter(MissedORE, Rejection, BB, IfBlocks, DomBI, AC),
+          Rejection, DomBI, Budget, HasMispredictPenalty,
+          [&] { return budgetToFold(BB, DomBI, Budget, TTI, AC, DL); });
       return Changed;
+    }
   }
 
   // If we folded the first phi, PN dangles at this point.  Refresh it.  If
@@ -9154,7 +9445,8 @@ bool SimplifyCFGOpt::simplifyOnce(BasicBlock *BB) {
     if (auto *PN = dyn_cast<PHINode>(BB->begin()))
       if (PN->getNumIncomingValues() == 2)
         if (foldTwoEntryPHINode(PN, TTI, Options.AC, DL,
-                                Options.SpeculateUnpredictables))
+                                Options.SpeculateUnpredictables,
+                                missedFoldEmitter(Options)))
           return true;
   }
 

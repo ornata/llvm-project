@@ -38,6 +38,9 @@ struct SimplifyCFGOptions {
   AssumptionCache *AC = nullptr;
   /// Receives the pass's remarks; with none, no remark is built.
   OptimizationRemarkEmitter *ORE = nullptr;
+  /// Whether missed folds are reported to ORE. Set only for a sweep over IR
+  /// that no simplification changes any more.
+  bool ReportMissedFolds = false;
 
   // Support 'builder' pattern to set members by name at construction time.
   SimplifyCFGOptions &bonusInstThreshold(int I) {

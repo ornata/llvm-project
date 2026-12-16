@@ -168,6 +168,18 @@ static bool tailMergeBlocksWithSimilarFunctionTerminators(Function &F) {
   return Changed;
 }
 
+/// Given \p F, \returns the headers of its loops, which SimplifyCFG keeps.
+static SmallVector<WeakVH, 16> collectLoopHeaders(Function &F) {
+  SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 32> Edges;
+  FindFunctionBackedges(F, Edges);
+  SmallPtrSet<BasicBlock *, 16> UniqueLoopHeaders;
+  for (const auto &Edge : Edges)
+    UniqueLoopHeaders.insert(const_cast<BasicBlock *>(Edge.second));
+
+  return SmallVector<WeakVH, 16>(UniqueLoopHeaders.begin(),
+                                 UniqueLoopHeaders.end());
+}
+
 /// Call SimplifyCFG on all the blocks in the function,
 /// iterating until no more changes are made.
 static bool iterativelySimplifyCFG(Function &F, const TargetTransformInfo &TTI,
@@ -175,14 +187,7 @@ static bool iterativelySimplifyCFG(Function &F, const TargetTransformInfo &TTI,
   bool Changed = false;
   bool LocalChange = true;
 
-  SmallVector<std::pair<const BasicBlock *, const BasicBlock *>, 32> Edges;
-  FindFunctionBackedges(F, Edges);
-  SmallPtrSet<BasicBlock *, 16> UniqueLoopHeaders;
-  for (const auto &Edge : Edges)
-    UniqueLoopHeaders.insert(const_cast<BasicBlock *>(Edge.second));
-
-  SmallVector<WeakVH, 16> LoopHeaders(UniqueLoopHeaders.begin(),
-                                      UniqueLoopHeaders.end());
+  SmallVector<WeakVH, 16> LoopHeaders = collectLoopHeaders(F);
 
   unsigned IterCnt = 0;
   (void)IterCnt;
@@ -203,13 +208,26 @@ static bool iterativelySimplifyCFG(Function &F, const TargetTransformInfo &TTI,
   return Changed;
 }
 
+/// Given \p F, which SimplifyCFG with \p Options no longer changes, sweeps it
+/// once more to report to Options.ORE the folds that are still missed.
+static void reportMissedFolds(Function &F, const TargetTransformInfo &TTI,
+                              const SimplifyCFGOptions &Options) {
+  SimplifyCFGOptions ReportOptions = Options;
+  ReportOptions.ReportMissedFolds = true;
+  SmallVector<WeakVH, 16> LoopHeaders = collectLoopHeaders(F);
+  bool Changed = false;
+  for (BasicBlock &BB : make_early_inc_range(F))
+    Changed |= simplifyCFG(&BB, TTI, ReportOptions, LoopHeaders);
+  assert(!Changed && "reporting missed folds changed the function");
+  (void)Changed;
+}
+
 static void applyCommandLineOverridesToOptions(const ScalarOptions &Opts,
                                                SimplifyCFGOptions &Options);
 
-static bool simplifyFunctionCFG(Function &F, const TargetTransformInfo &TTI,
-                                SimplifyCFGOptions Options) {
-  applyCommandLineOverridesToOptions(getScalarOptions(F), Options);
-
+static bool simplifyFunctionCFGToFixedPoint(Function &F,
+                                            const TargetTransformInfo &TTI,
+                                            const SimplifyCFGOptions &Options) {
   bool EverChanged = removeUnreachableBlocks(F);
   EverChanged |= tailMergeBlocksWithSimilarFunctionTerminators(F);
   EverChanged |= iterativelySimplifyCFG(F, TTI, Options);
@@ -235,6 +253,15 @@ static bool simplifyFunctionCFG(Function &F, const TargetTransformInfo &TTI,
   } while (EverChanged);
 
   return true;
+}
+
+static bool simplifyFunctionCFG(Function &F, const TargetTransformInfo &TTI,
+                                SimplifyCFGOptions Options) {
+  applyCommandLineOverridesToOptions(getScalarOptions(F), Options);
+  bool Changed = simplifyFunctionCFGToFixedPoint(F, TTI, Options);
+  if (Options.ORE)
+    reportMissedFolds(F, TTI, Options);
+  return Changed;
 }
 
 // Command-line settings override compile-time settings.
