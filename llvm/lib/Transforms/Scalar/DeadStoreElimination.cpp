@@ -3240,13 +3240,16 @@ static void appendLocation(DiagnosticInfoOptimizationBase &R, StringRef Key,
     R << ore::NV(Key, Loc);
 }
 
-/// \returns true if \p I is at the line of the return that ends its function,
-/// as the writes that the compiler adds at the closing brace are.
+/// \returns true if \p I is at the line of a return of its function, as the
+/// writes that the compiler adds at the closing brace are.
 static bool isAtReturn(const Instruction *I) {
-  const auto *Ret = dyn_cast<ReturnInst>(I->getParent()->getTerminator());
-  return Ret && hasSourceLine(Ret->getDebugLoc()) &&
-         hasSourceLine(I->getDebugLoc()) &&
-         I->getDebugLoc().getLine() == Ret->getDebugLoc().getLine();
+  if (!hasSourceLine(I->getDebugLoc()))
+    return false;
+  return any_of(*I->getFunction(), [I](const BasicBlock &BB) {
+    const auto *Ret = dyn_cast<ReturnInst>(BB.getTerminator());
+    return Ret && hasSourceLine(Ret->getDebugLoc()) &&
+           Ret->getDebugLoc().getLine() == I->getDebugLoc().getLine();
+  });
 }
 
 /// \returns what to call the object \p UO that a write goes to or through when
