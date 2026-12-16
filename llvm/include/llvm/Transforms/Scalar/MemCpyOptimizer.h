@@ -17,6 +17,7 @@
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/Compiler.h"
+#include <optional>
 
 namespace llvm {
 
@@ -36,6 +37,7 @@ class MemorySSA;
 class MemorySSAUpdater;
 class MemSetInst;
 class MemSetPatternInst;
+class OptimizationRemarkEmitter;
 class PostDominatorTree;
 class StoreInst;
 class TargetLibraryInfo;
@@ -51,6 +53,7 @@ class MemCpyOptPass : public OptionalPassInfoMixin<MemCpyOptPass> {
   MemorySSA *MSSA = nullptr;
   MemorySSAUpdater *MSSAU = nullptr;
   EarliestEscapeAnalysis *EEA = nullptr;
+  OptimizationRemarkEmitter *ORE = nullptr;
 
 public:
   MemCpyOptPass() = default;
@@ -83,7 +86,7 @@ private:
   // Helper functions
   bool runImpl(Function &F, TargetLibraryInfo *TLI, AAResults *AA,
                AssumptionCache *AC, DominatorTree *DT, PostDominatorTree *PDT,
-               MemorySSA *MSSA);
+               MemorySSA *MSSA, OptimizationRemarkEmitter *ORE);
   bool processStore(StoreInst *SI, BasicBlock::iterator &BBI);
   bool processStoreOfLoad(StoreInst *SI, LoadInst *LI, const DataLayout &DL,
                           BasicBlock::iterator &BBI);
@@ -93,6 +96,11 @@ private:
   bool processMemMove(MemMoveInst *M, BasicBlock::iterator &BBI);
   CallSlotResult performCallSlotOptzn(const CallSlotQuery &Query,
                                       BatchAAResults &BAA);
+  static bool isCallSlotLever(CallSlotResult Result);
+  static bool lacksCallSlotLever(CallSlotResult Lever, unsigned Assumed,
+                                 bool Missing);
+  bool remarkCallSlotKept(const std::optional<CallSlotQuery> &Slot,
+                          BatchAAResults &BAA, CallSlotResult Result);
   void rewriteCallSlot(const CallSlotPlan &Plan, Instruction *cpyLoad,
                        Instruction *cpyStore, Value *cpyDest, Value *cpySrc);
   bool processMemCpyMemCpyDependence(MemCpyInst *M, MemCpyInst *MDep,

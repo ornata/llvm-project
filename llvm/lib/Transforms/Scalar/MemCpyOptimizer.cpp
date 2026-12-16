@@ -28,12 +28,14 @@
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/MemorySSAUpdater.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -694,9 +696,84 @@ bool MemCpyOptPass::moveUp(StoreInst *SI, Instruction *P, const LoadInst *LI) {
   return true;
 }
 
+/// \returns a missed remark named \p Name about \p I. If \p I comes from
+/// inlined code, the remark is reported at the outermost call site in \p I's
+/// function.
+static OptimizationRemarkMissed makeMissedRemark(StringRef Name,
+                                                 const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  if (!Loc || !Loc->getInlinedAt())
+    return OptimizationRemarkMissed(DEBUG_TYPE, Name, I);
+  const DILocation *CallSite = Loc->getInlinedAt();
+  while (const DILocation *Outer = CallSite->getInlinedAt())
+    CallSite = Outer;
+  return OptimizationRemarkMissed(
+      DEBUG_TYPE, Name, DiagnosticLocation(DebugLoc(CallSite)), I->getParent());
+}
+
+/// \returns \p Name without the template arguments that a C++ or Rust
+/// function's name ends in, which can be longer than a line is wide.
+static StringRef dropTemplateArgs(StringRef Name) {
+  size_t Pos = Name.find('<');
+  if (Pos == StringRef::npos || Name.take_front(Pos).ends_with("operator"))
+    return Name;
+  return Name.take_front(Pos);
+}
+
+/// Given \p R, a remark about \p I made by makeMissedRemark, ends its line
+/// with the name of the function that the outermost call site inlined, if \p I
+/// comes from inlined code.
+static void appendInlinedFrom(DiagnosticInfoOptimizationBase &R,
+                              const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  if (!Loc || !Loc->getInlinedAt())
+    return;
+  // Each inlinedAt is the call site of the function the location before it is
+  // in; the last one is in I's function.
+  const DILocation *Inlined = Loc;
+  while (Inlined->getInlinedAt()->getInlinedAt())
+    Inlined = Inlined->getInlinedAt();
+  R << " (inlined from '"
+    << ore::NV("Inlined", dropTemplateArgs(
+                              Inlined->getScope()->getSubprogram()->getName()))
+    << "')";
+}
+
+/// Given \p R, a remark about \p I after ore::setExtraArgs(), adds where \p I
+/// is in the function that its outermost call site inlined, if it is.
+static void appendInlinedLoc(DiagnosticInfoOptimizationBase &R,
+                             const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  if (Loc && Loc->getInlinedAt())
+    R << ore::NV("InlinedLoc", I->getDebugLoc());
+}
+
+/// \returns true if \p I has a source location, but no line in it: the
+/// compiler made the code, so a remark about it names nothing to change.
+static bool isCompilerGenerated(const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  while (Loc && Loc->getInlinedAt())
+    Loc = Loc->getInlinedAt();
+  return Loc && Loc->getLine() == 0;
+}
+
+/// \returns the name of the function \p CB calls, as the source names it, or
+/// an empty string if \p CB does not call a known function, or only a mangled
+/// Swift symbol names it, which runs to hundreds of characters.
+static StringRef getCalleeName(const CallBase &CB) {
+  const Function *Callee = CB.getCalledFunction();
+  if (!Callee)
+    return StringRef();
+  if (const DISubprogram *SP = Callee->getSubprogram())
+    return dropTemplateArgs(SP->getName());
+  return Callee->getName().starts_with("$s") ? StringRef() : Callee->getName();
+}
+
 /// A copy that a call slot optimization could remove: \c Load reads the
 /// source and \c Store writes the destination, and \c GetC returns the call
-/// that writes the source.
+/// that writes the source. A check that a \c CallSlotResult in \c
+/// AssumedLevers names passes, as if a fact about the callee or the
+/// destination held. The call is rewritten only if \c Apply is set.
 struct MemCpyOptPass::CallSlotQuery {
   Instruction *Load;
   Instruction *Store;
@@ -705,6 +782,8 @@ struct MemCpyOptPass::CallSlotQuery {
   TypeSize Size;
   Align DestAlign;
   std::function<CallInst *()> GetC;
+  unsigned AssumedLevers = 0;
+  bool Apply = true;
 };
 
 /// The call that writes the source of a copy, and what moving the destination
@@ -800,12 +879,15 @@ bool MemCpyOptPass::processStoreOfLoad(StoreInst *SI, LoadInst *LI,
     return nullptr;
   };
 
-  CallSlotResult CallSlot = performCallSlotOptzn(
-      {LI, SI, SI->getPointerOperand()->stripPointerCasts(),
-       LI->getPointerOperand()->stripPointerCasts(),
-       DL.getTypeStoreSize(SI->getOperand(0)->getType()),
-       std::min(SI->getAlign(), LI->getAlign()), GetCall},
-      BAA);
+  std::optional<CallSlotQuery> Slot =
+      CallSlotQuery{LI,
+                    SI,
+                    SI->getPointerOperand()->stripPointerCasts(),
+                    LI->getPointerOperand()->stripPointerCasts(),
+                    DL.getTypeStoreSize(SI->getOperand(0)->getType()),
+                    std::min(SI->getAlign(), LI->getAlign()),
+                    GetCall};
+  CallSlotResult CallSlot = performCallSlotOptzn(*Slot, BAA);
   if (CallSlot == CallSlotResult::Applicable) {
     eraseInstruction(SI);
     eraseInstruction(LI);
@@ -827,7 +909,7 @@ bool MemCpyOptPass::processStoreOfLoad(StoreInst *SI, LoadInst *LI,
     return true;
   }
 
-  return false;
+  return remarkCallSlotKept(Slot, BAA, CallSlot);
 }
 
 bool MemCpyOptPass::processStore(StoreInst *SI, BasicBlock::iterator &BBI) {
@@ -1030,8 +1112,10 @@ MemCpyOptPass::performCallSlotOptzn(const CallSlotQuery &Query,
     // trap anyway if the pointer was not dereferenceable, we can forward the
     // pointer to the call. Perform optimization only for non-memcpy/memset
     // calls, as those are special cased later.
-    if (!isGuaranteedToTransferExecutionToSuccessor(C->getIterator(),
-                                                    cpyStore->getIterator())) {
+    if (lacksCallSlotLever(CallSlotResult::DestNotDereferenceable,
+                           Query.AssumedLevers,
+                           !isGuaranteedToTransferExecutionToSuccessor(
+                               C->getIterator(), cpyStore->getIterator()))) {
       LLVM_DEBUG(dbgs() << "Call Slot: Dest pointer not dereferenceable\n");
       return CallSlotResult::DestNotDereferenceable;
     }
@@ -1051,7 +1135,9 @@ MemCpyOptPass::performCallSlotOptzn(const CallSlotQuery &Query,
   //     guaranteed to be executed if C is. As it is a non-atomic access, it
   //     renders accesses from other threads undefined.
   //     TODO: This is currently not checked.
-  if (mayBeVisibleThroughUnwinding(cpyDest, C, cpyStore)) {
+  if (lacksCallSlotLever(CallSlotResult::DestVisibleOnUnwind,
+                         Query.AssumedLevers,
+                         mayBeVisibleThroughUnwinding(cpyDest, C, cpyStore))) {
     LLVM_DEBUG(dbgs() << "Call Slot: Dest may be visible through unwinding\n");
     return CallSlotResult::DestVisibleOnUnwind;
   }
@@ -1061,7 +1147,9 @@ MemCpyOptPass::performCallSlotOptzn(const CallSlotQuery &Query,
   bool isDestSufficientlyAligned = srcAlign <= cpyDestAlign;
   // If dest is not aligned enough and we can't increase its alignment then
   // bail out.
-  if (!isDestSufficientlyAligned && !isa<AllocaInst>(cpyDest)) {
+  if (lacksCallSlotLever(CallSlotResult::DestNotAligned, Query.AssumedLevers,
+                         !isDestSufficientlyAligned &&
+                             !isa<AllocaInst>(cpyDest))) {
     LLVM_DEBUG(dbgs() << "Call Slot: Dest not sufficiently aligned\n");
     return CallSlotResult::DestNotAligned;
   }
@@ -1089,10 +1177,12 @@ MemCpyOptPass::performCallSlotOptzn(const CallSlotQuery &Query,
 
   // Check whether src is captured by the called function, in which case there
   // may be further indirect uses of src.
-  bool SrcIsCaptured = any_of(C->args(), [&](Use &U) {
-    return U->stripPointerCasts() == cpySrc &&
-           !C->doesNotCapture(C->getArgOperandNo(&U));
-  });
+  bool SrcIsCaptured =
+      lacksCallSlotLever(CallSlotResult::SrcCaptured, Query.AssumedLevers,
+                         any_of(C->args(), [&](Use &U) {
+                           return U->stripPointerCasts() == cpySrc &&
+                                  !C->doesNotCapture(C->getArgOperandNo(&U));
+                         }));
 
   // If src is captured, then check whether there are any potential uses of
   // src through the captured pointer before the lifetime of src ends, either
@@ -1158,7 +1248,8 @@ MemCpyOptPass::performCallSlotOptzn(const CallSlotQuery &Query,
   // If necessary, perform additional analysis.
   if (isModOrRefSet(MR))
     MR = BAA.callCapturesBefore(C, DestWithSrcSize, DT);
-  if (isModOrRefSet(MR))
+  if (lacksCallSlotLever(CallSlotResult::CallMayAccessDest, Query.AssumedLevers,
+                         isModOrRefSet(MR)))
     return CallSlotResult::CallMayAccessDest;
 
   // We can't create address space casts here because we don't know if they're
@@ -1174,11 +1265,215 @@ MemCpyOptPass::performCallSlotOptzn(const CallSlotQuery &Query,
               [&](Use &U) { return U->stripPointerCasts() == cpySrc; }))
     return CallSlotResult::NotApplicable;
 
+  if (!Query.Apply)
+    return CallSlotResult::Applicable;
+
   // All the checks have passed, so do the transformation.
   rewriteCallSlot({C, srcAlloca, SkippedLifetimeStart,
                    isDestSufficientlyAligned, NeedMoveGEP},
                   cpyLoad, cpyStore, cpyDest, cpySrc);
   return CallSlotResult::Applicable;
+}
+
+bool MemCpyOptPass::isCallSlotLever(CallSlotResult Result) {
+  return Result >= CallSlotResult::DestNotDereferenceable;
+}
+
+bool MemCpyOptPass::lacksCallSlotLever(CallSlotResult Lever, unsigned Assumed,
+                                       bool Missing) {
+  return Missing && !(Assumed & (1u << static_cast<unsigned>(Lever)));
+}
+
+namespace {
+/// The attributes that would let a call slot optimization through.
+struct CallSlotAdvice {
+  SmallVector<StringRef, 3> CalleeAttrs;
+  SmallVector<StringRef, 3> DestAttrs;
+  SmallVector<unsigned, 2> CapturingArgs;
+  bool FunctionNoUnwind = false;
+  uint64_t DestAlign = 0;
+};
+} // end anonymous namespace
+
+/// Given \p C, whether the instructions between it and the copy always
+/// transfer execution and whether the destination is an argument, adds to
+/// \p Advice what makes the destination writable where the copy is.
+///
+/// \returns false if no attribute does.
+static bool adviseWritable(const CallInst &C, bool OthersTransfer,
+                           bool DestIsArgument, CallSlotAdvice &Advice) {
+  if (OthersTransfer) {
+    if (!C.hasFnAttr(Attribute::NoUnwind))
+      Advice.CalleeAttrs.push_back("nounwind");
+    if (!C.hasFnAttr(Attribute::WillReturn))
+      Advice.CalleeAttrs.push_back("willreturn");
+    return true;
+  }
+  if (!DestIsArgument)
+    return false;
+  Advice.DestAttrs.append({"writable", "noalias", "dereferenceable"});
+  return true;
+}
+
+/// Given \p C and whether none of the instructions between it and the copy
+/// may throw, adds to \p Advice what keeps an unwind from exposing the
+/// destination.
+static void adviseUnwind(const CallInst &C, bool OthersNoThrow,
+                         CallSlotAdvice &Advice) {
+  Advice.FunctionNoUnwind = true;
+  if (OthersNoThrow && !C.hasFnAttr(Attribute::NoUnwind) &&
+      !is_contained(Advice.CalleeAttrs, "nounwind"))
+    Advice.CalleeAttrs.insert(Advice.CalleeAttrs.begin(), "nounwind");
+}
+
+/// Given \p C and whether the destination is an argument, adds to \p Advice
+/// what keeps the call from accessing the destination.
+///
+/// \returns false if no attribute does.
+static bool adviseAccess(const CallInst &C, bool DestIsArgument,
+                         CallSlotAdvice &Advice) {
+  if (!C.getMemoryEffects().onlyAccessesArgPointees()) {
+    Advice.CalleeAttrs.push_back("memory(argmem: readwrite)");
+    return true;
+  }
+  if (is_contained(Advice.DestAttrs, "noalias"))
+    return true;
+  if (!DestIsArgument)
+    return false;
+  Advice.DestAttrs.insert(Advice.DestAttrs.begin(), "noalias");
+  return true;
+}
+
+/// Given \p C and \p Src, the source of the copy, adds to \p Advice the
+/// arguments of \p C that capture \p Src and that no attribute says do not.
+static void adviseCapture(const CallInst &C, const Value *Src,
+                          CallSlotAdvice &Advice) {
+  for (const Use &U : C.args())
+    if (U->stripPointerCasts() == Src &&
+        !C.doesNotCapture(C.getArgOperandNo(&U)))
+      Advice.CapturingArgs.push_back(C.getArgOperandNo(&U) + 1);
+}
+
+/// \returns \p Attrs as a space-separated list, with \p Align as the
+/// argument of `align`.
+static std::string joinAttrs(ArrayRef<StringRef> Attrs, uint64_t Align) {
+  std::string Text;
+  for (StringRef Attr : Attrs) {
+    if (!Text.empty())
+      Text += " ";
+    Text += Attr;
+    if (Attr == "align")
+      Text += "(" + std::to_string(Align) + ")";
+  }
+  return Text;
+}
+
+/// Given \p Store, the copy of the result of \p C into \p Dest that stays, and
+/// \p Advice, emits a missed remark that names the attributes that would
+/// remove it.
+static void emitResultCopyKept(OptimizationRemarkEmitter &ORE,
+                               Instruction *Store, uint64_t Bytes,
+                               const CallInst &C,
+                               const CallSlotAdvice &Advice) {
+  StringRef CalleeName = getCalleeName(C);
+  ORE.emit([&] {
+    OptimizationRemarkMissed R = makeMissedRemark("ResultCopyKept", Store);
+    auto AppendCallee = [&] {
+      if (CalleeName.empty())
+        R << "the call";
+      else
+        R << "'" << ore::NV("Callee", CalleeName) << "'";
+    };
+    R << "copy of ";
+    AppendCallee();
+    R << " result not removed (Bytes=" << ore::NV("Bytes", Bytes) << ")";
+    // The one fact to supply first: the callee's, then the function's, then
+    // the destination's.
+    if (!Advice.CalleeAttrs.empty()) {
+      R << "; ";
+      AppendCallee();
+      R << " not known to be " << joinAttrs(Advice.CalleeAttrs, 0);
+    } else if (Advice.FunctionNoUnwind) {
+      R << "; function not known to be nounwind";
+    } else if (!Advice.DestAttrs.empty()) {
+      R << "; destination not known to be "
+        << joinAttrs(Advice.DestAttrs, Advice.DestAlign);
+    } else if (!Advice.CapturingArgs.empty()) {
+      R << "; argument " << ore::NV("ArgNo", Advice.CapturingArgs.front())
+        << " of ";
+      AppendCallee();
+      R << " not known to be captures(none)";
+    }
+    appendInlinedFrom(R, Store);
+    R << ore::setExtraArgs();
+    appendInlinedLoc(R, Store);
+    if (!Advice.CalleeAttrs.empty())
+      R << ore::NV("CalleeAttrs", joinAttrs(Advice.CalleeAttrs, 0));
+    if (Advice.FunctionNoUnwind)
+      R << ore::NV("FunctionNoUnwind", true);
+    if (!Advice.DestAttrs.empty())
+      R << ore::NV("DestAttrs", joinAttrs(Advice.DestAttrs, Advice.DestAlign));
+    if (Advice.DestAlign)
+      R << ore::NV("Align", Advice.DestAlign);
+    for (unsigned ArgNo : Advice.CapturingArgs)
+      R << ore::NV("NoCaptureArg", ArgNo);
+    return R;
+  });
+}
+
+/// Given \p Slot, a copy that performCallSlotOptzn did not remove, and
+/// \p Result, the first check that failed, emits a missed remark naming what
+/// would remove it if each check that a fact can change is all that stops it.
+///
+/// \returns false, so a transform that gives up can return this call.
+bool MemCpyOptPass::remarkCallSlotKept(const std::optional<CallSlotQuery> &Slot,
+                                       BatchAAResults &BAA,
+                                       CallSlotResult Result) {
+  if (!ORE || !Slot || !isCallSlotLever(Result))
+    return false;
+  // Each check that a fact can change passes in turn, and the first that
+  // still fails after that is not one a fact can change.
+  CallSlotQuery Replay = *Slot;
+  Replay.Apply = false;
+  while (isCallSlotLever(Result)) {
+    Replay.AssumedLevers |= 1u << static_cast<unsigned>(Result);
+    Result = performCallSlotOptzn(Replay, BAA);
+  }
+  if (Result != CallSlotResult::Applicable || isCompilerGenerated(Replay.Store))
+    return false;
+
+  CallInst *C = Replay.GetC();
+  auto Between =
+      make_range(std::next(C->getIterator()), Replay.Store->getIterator());
+  bool OthersTransfer = isGuaranteedToTransferExecutionToSuccessor(
+      Between.begin(), Between.end());
+  bool OthersNoThrow =
+      none_of(Between, [](const Instruction &I) { return I.mayThrow(); });
+  bool DestIsArgument = isa<Argument>(Replay.Dest->stripPointerCasts());
+  auto Wants = [&](CallSlotResult Lever) {
+    return Replay.AssumedLevers & (1u << static_cast<unsigned>(Lever));
+  };
+
+  // A check that only a fact no attribute states can change gets no remark.
+  CallSlotAdvice Advice;
+  if (Wants(CallSlotResult::DestNotDereferenceable) &&
+      !adviseWritable(*C, OthersTransfer, DestIsArgument, Advice))
+    return false;
+  if (Wants(CallSlotResult::DestVisibleOnUnwind))
+    adviseUnwind(*C, OthersNoThrow, Advice);
+  if (Wants(CallSlotResult::CallMayAccessDest) &&
+      !adviseAccess(*C, DestIsArgument, Advice))
+    return false;
+  if (Wants(CallSlotResult::DestNotAligned)) {
+    Advice.DestAlign = cast<AllocaInst>(Replay.Src)->getAlign().value();
+    Advice.DestAttrs.push_back("align");
+  }
+  if (Wants(CallSlotResult::SrcCaptured))
+    adviseCapture(*C, Replay.Src, Advice);
+
+  emitResultCopyKept(*ORE, Replay.Store, Replay.Size.getFixedValue(), *C,
+                     Advice);
+  return false;
 }
 
 /// Given \p Plan, the call that writes the source of a copy and what moving the
@@ -1987,6 +2282,8 @@ bool MemCpyOptPass::processMemCpy(MemCpyInst *M, BasicBlock::iterator &BBI) {
       }
 
   BatchAAResults BAA(*AA, EEA);
+  std::optional<CallSlotQuery> Slot;
+  CallSlotResult CallSlot = CallSlotResult::NotApplicable;
   // FIXME: Not using getClobberingMemoryAccess() here due to PR54682.
   MemoryAccess *AnyClobber = MA->getDefiningAccess();
   MemoryLocation DestLoc = MemoryLocation::getForDest(M);
@@ -2018,12 +2315,14 @@ bool MemCpyOptPass::processMemCpy(MemCpyInst *M, BasicBlock::iterator &BBI) {
     if (Instruction *MI = MD->getMemoryInst()) {
       if (auto *CopySize = dyn_cast<ConstantInt>(M->getLength())) {
         if (auto *C = dyn_cast<CallInst>(MI)) {
-          CallSlotResult CallSlot = performCallSlotOptzn(
-              {M, M, M->getDest(), M->getSource(),
-               TypeSize::getFixed(CopySize->getZExtValue()),
-               M->getDestAlign().valueOrOne(),
-               [C]() -> CallInst * { return C; }},
-              BAA);
+          Slot = CallSlotQuery{M,
+                               M,
+                               M->getDest(),
+                               M->getSource(),
+                               TypeSize::getFixed(CopySize->getZExtValue()),
+                               M->getDestAlign().valueOrOne(),
+                               [C]() -> CallInst * { return C; }};
+          CallSlot = performCallSlotOptzn(*Slot, BAA);
           if (CallSlot == CallSlotResult::Applicable) {
             LLVM_DEBUG(dbgs() << "Performed call slot optimization:\n"
                               << "    call: " << *C << "\n"
@@ -2070,7 +2369,7 @@ bool MemCpyOptPass::processMemCpy(MemCpyInst *M, BasicBlock::iterator &BBI) {
     return true;
   }
 
-  return false;
+  return remarkCallSlotKept(Slot, BAA, CallSlot);
 }
 
 /// Memmove calls with overlapping src/dest buffers that come after a memset may
@@ -2397,8 +2696,12 @@ PreservedAnalyses MemCpyOptPass::run(Function &F, FunctionAnalysisManager &AM) {
   auto *DT = &AM.getResult<DominatorTreeAnalysis>(F);
   auto *PDT = &AM.getResult<PostDominatorTreeAnalysis>(F);
   auto *MSSA = &AM.getResult<MemorySSAAnalysis>(F);
+  OptimizationRemarkEmitter *ORE =
+      OptimizationRemarkEmitter::allowExtraAnalysis(F, DEBUG_TYPE)
+          ? &AM.getResult<OptimizationRemarkEmitterAnalysis>(F)
+          : nullptr;
 
-  bool MadeChange = runImpl(F, &TLI, AA, AC, DT, PDT, &MSSA->getMSSA());
+  bool MadeChange = runImpl(F, &TLI, AA, AC, DT, PDT, &MSSA->getMSSA(), ORE);
   if (!MadeChange)
     return PreservedAnalyses::all();
 
@@ -2411,7 +2714,7 @@ PreservedAnalyses MemCpyOptPass::run(Function &F, FunctionAnalysisManager &AM) {
 bool MemCpyOptPass::runImpl(Function &F, TargetLibraryInfo *TLI_,
                             AliasAnalysis *AA_, AssumptionCache *AC_,
                             DominatorTree *DT_, PostDominatorTree *PDT_,
-                            MemorySSA *MSSA_) {
+                            MemorySSA *MSSA_, OptimizationRemarkEmitter *ORE_) {
   bool MadeChange = false;
   TLI = TLI_;
   AA = AA_;
@@ -2428,6 +2731,15 @@ bool MemCpyOptPass::runImpl(Function &F, TargetLibraryInfo *TLI_,
     if (!iterateOnFunction(F))
       break;
     MadeChange = true;
+  }
+
+  // The last iteration made no change, so one more reports each missed
+  // transform once, after every attempt at it has failed.
+  if (ORE_) {
+    ORE = ORE_;
+    [[maybe_unused]] bool Changed = iterateOnFunction(F);
+    assert(!Changed && "Reporting remarks must not change the function");
+    ORE = nullptr;
   }
 
   if (VerifyMemorySSA)
