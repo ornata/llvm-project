@@ -607,6 +607,23 @@ static const Instruction *getRemarkAnchor(const Instruction *I) {
   return SameLine ? CondI : I;
 }
 
+/// Given \p Term, a terminator JumpThreading is about to change, emits a passed
+/// remark \p Name saying \p What, if \p ORE is set. \p Detail goes only in
+/// the remark's YAML record.
+static void remarkChanged(OptimizationRemarkEmitter *ORE, StringRef Name,
+                          const Instruction *Term, StringRef What,
+                          StringRef Detail = "") {
+  if (!ORE)
+    return;
+  ORE->emit([&] {
+    OptimizationRemark R(DEBUG_TYPE, Name, getRemarkAnchor(Term));
+    R << What;
+    if (!Detail.empty())
+      R << ore::setExtraArgs() << Detail;
+    return R;
+  });
+}
+
 /// \returns what the duplication \p D would have done to the code, as the
 /// start of its missed remark.
 static StringRef describeDuplication(Duplication D) {
@@ -1248,6 +1265,8 @@ bool JumpThreadingPass::processBlock(BasicBlock *BB) {
     Instruction *NewBI = UncondBrInst::Create(BBTerm->getSuccessor(BestSucc),
                                               BBTerm->getIterator());
     NewBI->setDebugLoc(BBTerm->getDebugLoc());
+    remarkChanged(ORE, "Folded", BBTerm,
+                  "branch removed: condition is undefined");
     ++NumFolds;
     BBTerm->eraseFromParent();
     DTU->applyUpdatesPermissive(Updates);
@@ -1263,6 +1282,8 @@ bool JumpThreadingPass::processBlock(BasicBlock *BB) {
     LLVM_DEBUG(dbgs() << "  In block '" << BB->getName()
                       << "' folding terminator: " << *BB->getTerminator()
                       << '\n');
+    remarkChanged(ORE, "Folded", BB->getTerminator(),
+                  "branch removed: result is known");
     ++NumFolds;
     ConstantFoldTerminator(BB, true, nullptr, DTU.get());
     if (auto *BPI = getBPI())
@@ -1413,6 +1434,8 @@ bool JumpThreadingPass::processImpliedCondition(BasicBlock *BB) {
       UncondBrInst *UncondBI =
           UncondBrInst::Create(KeepSucc, BI->getIterator());
       UncondBI->setDebugLoc(BI->getDebugLoc());
+      remarkChanged(ORE, "Folded", BI,
+                    "branch removed: an earlier branch decides it");
       ++NumFolds;
       BI->eraseFromParent();
       if (FICond)
@@ -1903,6 +1926,8 @@ bool JumpThreadingPass::processThreadableEdges(Value *Cond, BasicBlock *BB,
       Instruction *Term = BB->getTerminator();
       Instruction *NewBI = UncondBrInst::Create(OnlyDest, Term->getIterator());
       NewBI->setDebugLoc(Term->getDebugLoc());
+      remarkChanged(ORE, "Folded", Term,
+                    "branch removed: same result on every path into it");
       ++NumFolds;
       Term->eraseFromParent();
       DTU->applyUpdatesPermissive(Updates);
@@ -2646,6 +2671,8 @@ void JumpThreadingPass::threadEdge(BasicBlock *BB,
                                    const SmallVectorImpl<BasicBlock *> &PredBBs,
                                    BasicBlock *SuccBB) {
   assert(SuccBB != BB && "Don't create an infinite loop");
+  remarkChanged(ORE, "Threaded", BB->getTerminator(), "branch threaded",
+                "; skipped on paths where its result is known");
 
   assert(!LoopHeaders.count(BB) && !LoopHeaders.count(SuccBB) &&
          "Don't thread across loop headers");
@@ -2908,6 +2935,9 @@ bool JumpThreadingPass::duplicateCondBranchOnPHIIntoPred(
                       << "' - Cost is too high: " << DuplicationCost << "\n");
     return noteMissedDuplication(Duplication::CopyBranch, BB->getTerminator());
   }
+
+  remarkChanged(ORE, "Duplicated", BB->getTerminator(),
+                "branch copied into its predecessor");
 
   // And finally, do it!  Start by factoring the predecessors if needed.
   std::vector<DominatorTree::UpdateType> Updates;
