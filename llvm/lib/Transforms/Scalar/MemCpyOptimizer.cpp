@@ -32,10 +32,12 @@
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/DebugProgramInstruction.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -696,6 +698,14 @@ bool MemCpyOptPass::moveUp(StoreInst *SI, Instruction *P, const LoadInst *LI) {
   return true;
 }
 
+namespace {
+/// A source variable, and whether it holds a pointer to the object it names.
+struct SourceVariable {
+  StringRef Name;
+  bool IsPointer;
+};
+} // end anonymous namespace
+
 /// \returns a missed remark named \p Name about \p I. If \p I comes from
 /// inlined code, the remark is reported at the outermost call site in \p I's
 /// function.
@@ -746,6 +756,78 @@ static void appendInlinedLoc(DiagnosticInfoOptimizationBase &R,
   const DILocation *Loc = I->getDebugLoc().get();
   if (Loc && Loc->getInlinedAt())
     R << ore::NV("InlinedLoc", I->getDebugLoc());
+}
+
+/// \returns true if \p Var is declared to hold a pointer.
+static bool isPointerVariable(const DILocalVariable *Var) {
+  const DIType *Ty = Var->getType();
+  while (const auto *Derived = dyn_cast_or_null<DIDerivedType>(Ty)) {
+    unsigned Tag = Derived->getTag();
+    if (Tag == dwarf::DW_TAG_pointer_type)
+      return true;
+    if (Tag != dwarf::DW_TAG_typedef && Tag != dwarf::DW_TAG_const_type &&
+        Tag != dwarf::DW_TAG_volatile_type)
+      return false;
+    Ty = Derived->getBaseType();
+  }
+  return false;
+}
+
+/// \returns true if \p DVR says that its variable holds \p V unchanged, or
+/// lives at \p V, in the function, or inlined copy of one, that \p AtLoc is in.
+static bool holdsValueAt(const DbgVariableRecord &DVR, const Value *V,
+                         const DILocation *AtLoc) {
+  const DILocation *VarLoc = DVR.getDebugLoc().get();
+  return DVR.getNumVariableLocationOps() == 1 &&
+         DVR.getVariableLocationOp(0) == V &&
+         DVR.getExpression()->getNumElements() == 0 && VarLoc &&
+         VarLoc->getInlinedAt() == AtLoc->getInlinedAt() &&
+         VarLoc->getScope()->getSubprogram() ==
+             AtLoc->getScope()->getSubprogram();
+}
+
+/// \returns the source variable that holds \p V, or lives at it, at \p At: the
+/// variable whose last debug record before \p At, in the blocks that \p DT says
+/// dominate \p At, says so, in the function, or inlined copy of one, that
+/// \p At comes from. \returns none if there is no such variable.
+static std::optional<SourceVariable>
+findSourceVariable(const Value *V, const Instruction *At,
+                   const DominatorTree &DT) {
+  const DILocation *AtLoc = At->getDebugLoc().get();
+  if (!AtLoc)
+    return std::nullopt;
+  // Walk back from At; the first record of each variable is its value at At.
+  SmallPtrSet<const DILocalVariable *, 8> Seen;
+  const BasicBlock *AtBB = At->getParent();
+  for (const DomTreeNode *Node = DT.getNode(AtBB); Node;
+       Node = Node->getIDom()) {
+    const BasicBlock *BB = Node->getBlock();
+    auto End = BB == AtBB ? std::next(At->getIterator()) : BB->end();
+    for (const Instruction &I : reverse(make_range(BB->begin(), End)))
+      for (const DbgVariableRecord &DVR :
+           reverse(filterDbgVars(I.getDbgRecordRange())))
+        if (Seen.insert(DVR.getVariable()).second &&
+            holdsValueAt(DVR, V, AtLoc))
+          return SourceVariable{DVR.getVariable()->getName(),
+                                !DVR.isDbgDeclare() &&
+                                    isPointerVariable(DVR.getVariable())};
+  }
+  return std::nullopt;
+}
+
+/// Given \p R, a remark about \p At, appends \p Before and then 'name' under
+/// \p Key if debug info names the variable that holds \p V, or lives at it, at
+/// \p At, and \p Other otherwise.
+static void appendVariable(OptimizationRemarkMissed &R, const Instruction *At,
+                           const DominatorTree &DT, StringRef Key,
+                           const Value *V, StringRef Before, StringRef Other) {
+  std::optional<SourceVariable> Var = findSourceVariable(V, At, DT);
+  if (!Var || Var->Name.empty()) {
+    R << Other;
+    return;
+  }
+  R << Before << "'" << (Var->IsPointer ? "*" : "") << ore::NV(Key, Var->Name)
+    << "'";
 }
 
 /// \returns true if \p I has a source location, but no line in it: the
@@ -1372,8 +1454,8 @@ static std::string joinAttrs(ArrayRef<StringRef> Attrs, uint64_t Align) {
 /// \p Advice, emits a missed remark that names the attributes that would
 /// remove it.
 static void emitResultCopyKept(OptimizationRemarkEmitter &ORE,
-                               Instruction *Store, uint64_t Bytes,
-                               const CallInst &C,
+                               const DominatorTree &DT, Instruction *Store,
+                               Value *Dest, uint64_t Bytes, const CallInst &C,
                                const CallSlotAdvice &Advice) {
   StringRef CalleeName = getCalleeName(C);
   ORE.emit([&] {
@@ -1386,7 +1468,9 @@ static void emitResultCopyKept(OptimizationRemarkEmitter &ORE,
     };
     R << "copy of ";
     AppendCallee();
-    R << " result not removed (Bytes=" << ore::NV("Bytes", Bytes) << ")";
+    R << " result";
+    appendVariable(R, Store, DT, "Dest", Dest, " into ", "");
+    R << " not removed (Bytes=" << ore::NV("Bytes", Bytes) << ")";
     // The one fact to supply first: the callee's, then the function's, then
     // the destination's.
     if (!Advice.CalleeAttrs.empty()) {
@@ -1471,8 +1555,8 @@ bool MemCpyOptPass::remarkCallSlotKept(const std::optional<CallSlotQuery> &Slot,
   if (Wants(CallSlotResult::SrcCaptured))
     adviseCapture(*C, Replay.Src, Advice);
 
-  emitResultCopyKept(*ORE, Replay.Store, Replay.Size.getFixedValue(), *C,
-                     Advice);
+  emitResultCopyKept(*ORE, *DT, Replay.Store, Replay.Dest,
+                     Replay.Size.getFixedValue(), *C, Advice);
   return false;
 }
 

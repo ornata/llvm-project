@@ -6,7 +6,7 @@
 
 target datalayout = "e-i64:64-f80:128-n8:16:32:64-S128"
 
-; REMARK: remark: callslot.c:12:8: copy of 'may_throw' result not removed (Bytes=64); 'may_throw' not known to be nounwind
+; REMARK: remark: callslot.c:12:8: copy of 'may_throw' result into '*out' not removed (Bytes=64); 'may_throw' not known to be nounwind
 ; REMARK: remark: callslot.c:22:8: copy of 'slow' result not removed (Bytes=64); 'slow' not known to be willreturn
 ; REMARK: remark: callslot.c:32:8: copy of 'keep' result not removed (Bytes=64); argument 1 of 'keep' not known to be captures(none)
 ; REMARK: remark: callslot.c:42:8: copy of 'touchy' result not removed (Bytes=64); 'touchy' not known to be memory(argmem: readwrite)
@@ -16,6 +16,7 @@ target datalayout = "e-i64:64-f80:128-n8:16:32:64-S128"
 ; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 12, Column: 8 }
 ; YAML-NEXT:  Function: unwind
 ; YAML:       - Callee: may_throw
+; YAML:       - Dest: out
 ; YAML:       - Bytes: '64'
 ; YAML-LABEL: Name: ResultCopyKept
 ; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 22, Column: 8 }
