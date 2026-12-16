@@ -20,6 +20,7 @@
 #include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/Loads.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
@@ -28,6 +29,7 @@
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -105,12 +107,14 @@ class CVPImpl {
   LazyValueInfo *LVI;
   DominatorTree *DT;
   const SimplifyQuery SQ;
+  /// Receives the pass's remarks; with none, no remark is built.
+  OptimizationRemarkEmitter *ORE;
   std::optional<ConstantRange> RetRange;
 
 public:
   CVPImpl(Function &F, LazyValueInfo *LVI, DominatorTree *DT,
-          const SimplifyQuery &SQ)
-      : F(F), LVI(LVI), DT(DT), SQ(SQ) {}
+          const SimplifyQuery &SQ, OptimizationRemarkEmitter *ORE)
+      : F(F), LVI(LVI), DT(DT), SQ(SQ), ORE(ORE) {}
 
   bool run();
 
@@ -157,6 +161,211 @@ private:
                                   bool WantNUW);
 };
 } // end anonymous namespace
+
+/// Given \p ORE and \p Build, a callable returning an OptimizationRemarkMissed,
+/// emits that remark if \p ORE is set and the remark is enabled.
+///
+/// \returns false, so a transform that gives up can return this call.
+template <typename RemarkBuilder>
+static bool missedTransform(OptimizationRemarkEmitter *ORE,
+                            RemarkBuilder Build) {
+  if (ORE)
+    ORE->emit(Build);
+  return false;
+}
+
+/// \returns the location in \p I's inlining chain that is in the function the
+/// outermost inlined call site in \p I's function inlined, or null if \p I does
+/// not come from inlined code.
+static const DILocation *getOutermostInlinedLoc(const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  if (!Loc || !Loc->getInlinedAt())
+    return nullptr;
+  // Each inlinedAt is the call site of the function the location before it is
+  // in; the last one is in I's function.
+  while (const DILocation *CallSite = Loc->getInlinedAt()) {
+    if (!CallSite->getInlinedAt())
+      break;
+    Loc = CallSite;
+  }
+  return Loc;
+}
+
+/// \returns a remark of type \p RemarkT named \p Name about \p I. If \p I comes
+/// from inlined code, the remark is reported at the outermost call site in
+/// \p I's function.
+template <typename RemarkT>
+static RemarkT makeRemark(StringRef Name, const Instruction *I) {
+  const DILocation *Inlined = getOutermostInlinedLoc(I);
+  if (!Inlined)
+    return RemarkT(DEBUG_TYPE, Name, I);
+  return RemarkT(DEBUG_TYPE, Name,
+                 DiagnosticLocation(DebugLoc(Inlined->getInlinedAt())),
+                 I->getParent());
+}
+
+/// \returns \p Name without its template arguments, which can run to hundreds
+/// of characters, unless that leaves nothing or an operator.
+static StringRef getShortName(StringRef Name) {
+  StringRef Short = Name.take_until([](char C) { return C == '<'; });
+  return Short.empty() || Short.ends_with("operator") ? Name : Short;
+}
+
+/// Given \p R, a remark about \p I, appends " (inlined from 'F')" if \p I comes
+/// from inlined code, where F is the function the outermost inlined call site
+/// inlined, without its template arguments.
+template <typename RemarkT>
+static void appendInlinedFrom(RemarkT &R, const Instruction *I) {
+  if (const DILocation *Inlined = getOutermostInlinedLoc(I))
+    R << " (inlined from '"
+      << ore::NV("Inlined",
+                 getShortName(Inlined->getScope()->getSubprogram()->getName()))
+      << "')";
+}
+
+/// Given \p R, a remark about \p I, appends the location of \p I, and the name
+/// of the function it is in if appendInlinedFrom shortened it, if \p I comes
+/// from inlined code, as the remark is reported at the call site.
+template <typename RemarkT>
+static void appendInlinedLoc(RemarkT &R, const Instruction *I) {
+  const DILocation *Inlined = getOutermostInlinedLoc(I);
+  if (!Inlined)
+    return;
+  StringRef Name = Inlined->getScope()->getSubprogram()->getName();
+  if (getShortName(Name) != Name)
+    R << ore::NV("InlinedName", Name);
+  R << ore::NV("InlinedLoc", I->getDebugLoc());
+}
+
+/// \returns true if \p DVR says that its variable holds \p V unchanged, in the
+/// function, or inlined copy of one, that \p AtLoc is in.
+static bool holdsValueAt(const DbgVariableRecord &DVR, const Value *V,
+                         const DILocation *AtLoc) {
+  // A record with an expression describes a value computed from its operand.
+  const DILocation *VarLoc = DVR.getDebugLoc().get();
+  return !DVR.isDbgDeclare() && DVR.getNumVariableLocationOps() == 1 &&
+         DVR.getVariableLocationOp(0) == V &&
+         DVR.getExpression()->getNumElements() == 0 && VarLoc &&
+         VarLoc->getInlinedAt() == AtLoc->getInlinedAt() &&
+         VarLoc->getScope()->getSubprogram() ==
+             AtLoc->getScope()->getSubprogram();
+}
+
+/// \returns the name of the source variable that holds \p V, or the value that
+/// \p V extends, at \p At: the variable whose last debug record before \p At,
+/// in the blocks that \p DT says dominate \p At, says it holds that value in
+/// the function, or inlined copy of one, that \p At comes from. \returns an
+/// empty string if there is no such variable.
+static StringRef getVariableName(Value *V, const Instruction *At,
+                                 const DominatorTree &DT) {
+  using namespace llvm::PatternMatch;
+  const DILocation *AtLoc = At->getDebugLoc().get();
+  if (!AtLoc)
+    return StringRef();
+  Value *Extended;
+  if (match(V, m_ZExtOrSExt(m_Value(Extended))))
+    V = Extended;
+  // Walk back from At; the first record of each variable is its value at At.
+  SmallPtrSet<const DILocalVariable *, 8> Seen;
+  const BasicBlock *AtBB = At->getParent();
+  for (const DomTreeNode *Node = DT.getNode(AtBB); Node;
+       Node = Node->getIDom()) {
+    const BasicBlock *BB = Node->getBlock();
+    auto End = BB == AtBB ? std::next(At->getIterator()) : BB->end();
+    for (const Instruction &I : reverse(make_range(BB->begin(), End)))
+      for (const DbgVariableRecord &DVR :
+           reverse(filterDbgVars(I.getDbgRecordRange())))
+        if (Seen.insert(DVR.getVariable()).second &&
+            holdsValueAt(DVR, V, AtLoc))
+          return DVR.getVariable()->getName();
+  }
+  return StringRef();
+}
+
+/// Given \p R, a remark about \p At, appends \p Role, followed by the name of
+/// the source variable that \p V holds at \p At under the key \p Key, if
+/// debug info names one.
+static void appendOperand(OptimizationRemarkMissed &R, const Instruction *At,
+                          const DominatorTree &DT, StringRef Role,
+                          StringRef Key, Value *V) {
+  R << Role;
+  StringRef Name = getVariableName(V, At, DT);
+  if (!Name.empty())
+    R << " '" << ore::NV(Key, Name) << "'";
+}
+
+/// \returns a remark argument holding \p V, as a \p Signed integer if \p Signed
+/// is set, under the key \p Prefix followed by \p Key.
+static ore::NV valueArg(StringRef Prefix, StringRef Key, const APInt &V,
+                        bool Signed) {
+  return ore::NV((Prefix + Key).str(), toString(V, 10, Signed));
+}
+
+/// \returns the smallest value in \p CR, read as integers that are \p Signed
+/// if \p Signed is set.
+static APInt getSmallest(const ConstantRange &CR, bool Signed) {
+  return Signed ? CR.getSignedMin() : CR.getUnsignedMin();
+}
+
+/// \returns the largest value in \p CR, read as integers that are \p Signed
+/// if \p Signed is set.
+static APInt getLargest(const ConstantRange &CR, bool Signed) {
+  return Signed ? CR.getSignedMax() : CR.getUnsignedMax();
+}
+
+/// Given \p R, appends the smallest and the largest value in \p CR, read as
+/// integers that are \p Signed if \p Signed is set: "is at least <Min>", "is
+/// at most <Max>", "is between <Min> and <Max>", or, if \p CR wraps around
+/// both ends of that order, "is not between <NotMin> and <NotMax>". Each key
+/// starts with \p Prefix.
+static void appendBounds(OptimizationRemarkMissed &R, const ConstantRange &CR,
+                         bool Signed, StringRef Prefix) {
+  ConstantRange Full = ConstantRange::getFull(CR.getBitWidth());
+  APInt Min = getSmallest(CR, Signed);
+  APInt Max = getLargest(CR, Signed);
+  bool HasMin = Min != getSmallest(Full, Signed);
+  bool HasMax = Max != getLargest(Full, Signed);
+  if (HasMin && HasMax) {
+    R << "is between " << valueArg(Prefix, "Min", Min, Signed) << " and "
+      << valueArg(Prefix, "Max", Max, Signed);
+    return;
+  }
+  if (HasMin) {
+    R << "is at least " << valueArg(Prefix, "Min", Min, Signed);
+    return;
+  }
+  if (HasMax) {
+    R << "is at most " << valueArg(Prefix, "Max", Max, Signed);
+    return;
+  }
+  // The values CR leaves out are contiguous in that order.
+  ConstantRange Missing = CR.inverse();
+  R << "is not between "
+    << valueArg(Prefix, "NotMin", getSmallest(Missing, Signed), Signed)
+    << " and "
+    << valueArg(Prefix, "NotMax", getLargest(Missing, Signed), Signed);
+}
+
+/// Given \p R, appends what the values in \p CR are, read as integers that are
+/// \p Signed if \p Signed is set: "may be any value", "is <Value>", "is not
+/// <Not>", or their bounds as appendBounds writes them. Each key starts with
+/// \p Prefix.
+static void appendValues(OptimizationRemarkMissed &R, const ConstantRange &CR,
+                         bool Signed, StringRef Prefix) {
+  if (CR.isFullSet()) {
+    R << "may be any value";
+    return;
+  }
+  if (const APInt *V = CR.getSingleElement()) {
+    R << "is " << valueArg(Prefix, "Value", *V, Signed);
+    return;
+  }
+  if (const APInt *V = CR.getSingleMissingElement()) {
+    R << "is not " << valueArg(Prefix, "Not", *V, Signed);
+    return;
+  }
+  appendBounds(R, CR, Signed, Prefix);
+}
 
 Constant *CVPImpl::getConstantAt(Value *V, Instruction *At, const Use *U) {
   if (Constant *C = LVI->getConstant(V, At, U))
@@ -1036,6 +1245,96 @@ static bool narrowUDivOrURem(BinaryOperator *Instr, const ConstantRange &XCR,
   return true;
 }
 
+/// Given \p ORE and the signed division or remainder \p Instr, whose dividend
+/// is in \p LCR and which CVP did not change, emits a missed remark saying that
+/// the dividend may be negative or positive. \p DT names the dividend, as
+/// getVariableName does.
+///
+/// It stays silent unless the divisor is a constant, as only then is the
+/// unsigned operation cheaper: a shift, a mask or a multiplication without the
+/// corrections for a negative dividend.
+///
+/// \returns false, so a transform that gives up can return this call.
+static bool remarkSignUnknown(OptimizationRemarkEmitter *ORE,
+                              BinaryOperator *Instr, const ConstantRange &LCR,
+                              const DominatorTree &DT) {
+  if (!ORE || !isa<Constant>(Instr->getOperand(1)) ||
+      getDomain(LCR) != Domain::Unknown)
+    return false;
+  return missedTransform(ORE, [&] {
+    bool IsDiv = Instr->getOpcode() == Instruction::SDiv;
+    auto R = makeRemark<OptimizationRemarkMissed>(
+        IsDiv ? "SDivNotUnsigned" : "SRemNotUnsigned", Instr);
+    R << "signed " << (IsDiv ? "division" : "remainder")
+      << " not made unsigned: ";
+    appendOperand(R, Instr, DT, "dividend", "Dividend", Instr->getOperand(0));
+    R << " may be negative";
+    appendInlinedFrom(R, Instr);
+    R << "; a non-negative dividend would allow it" << ore::setExtraArgs()
+      << "the dividend ";
+    appendValues(R, LCR, /*Signed=*/true, "Dividend");
+    appendInlinedLoc(R, Instr);
+    return R;
+  });
+}
+
+/// Given \p R, a remark about the division \p Div, whose dividend needs
+/// \p DividendBits bits and divisor \p DivisorBits, appends each operand that
+/// needs more than \p NarrowWidth bits, with the bits it needs. \p DT names
+/// the operands, as getVariableName does.
+static void appendWideOperands(OptimizationRemarkMissed &R,
+                               const BinaryOperator *Div,
+                               const DominatorTree &DT, unsigned DividendBits,
+                               unsigned DivisorBits, unsigned NarrowWidth) {
+  if (DividendBits > NarrowWidth) {
+    appendOperand(R, Div, DT, "dividend", "Dividend", Div->getOperand(0));
+    R << " needs " << ore::NV("DividendBits", DividendBits)
+      << (DivisorBits > NarrowWidth ? "" : " bits");
+  }
+  if (DividendBits > NarrowWidth && DivisorBits > NarrowWidth)
+    R << ", ";
+  if (DivisorBits > NarrowWidth) {
+    appendOperand(R, Div, DT, "divisor", "Divisor", Div->getOperand(1));
+    R << " needs " << ore::NV("DivisorBits", DivisorBits) << " bits";
+  }
+}
+
+/// Given \p ORE and the unsigned division or remainder \p Instr, whose operands
+/// are in \p XCR and \p YCR and which narrowUDivOrURem did not narrow, emits a
+/// missed remark naming each operand that needs more bits than the next
+/// narrower width. \p DT names the operands, as getVariableName does.
+///
+/// It stays silent for a constant divisor, which the backend turns into a
+/// multiplication, for a division of 32 bits or fewer, which common targets
+/// do no faster when narrower, and when nothing bounds either operand.
+///
+/// \returns false, so a transform that gives up can return this call.
+static bool remarkNotNarrowed(OptimizationRemarkEmitter *ORE,
+                              BinaryOperator *Instr, const ConstantRange &XCR,
+                              const ConstantRange &YCR,
+                              const DominatorTree &DT) {
+  unsigned Width = Instr->getType()->getScalarSizeInBits();
+  unsigned NarrowWidth = llvm::bit_floor(Width - 1);
+  unsigned XBits = XCR.getActiveBits();
+  unsigned YBits = YCR.getActiveBits();
+  if (!ORE || NarrowWidth < 32 || isa<Constant>(Instr->getOperand(1)) ||
+      (XBits == Width && YBits == Width))
+    return false;
+  return missedTransform(ORE, [&] {
+    bool IsDiv = Instr->getOpcode() == Instruction::UDiv;
+    auto R = makeRemark<OptimizationRemarkMissed>(
+        IsDiv ? "UDivNotNarrowed" : "URemNotNarrowed", Instr);
+    StringRef Kind = IsDiv ? "division" : "remainder";
+    R << ore::NV("Width", Width) << "-bit " << Kind << " not narrowed to "
+      << ore::NV("NarrowWidth", NarrowWidth) << " bits: ";
+    appendWideOperands(R, Instr, DT, XBits, YBits, NarrowWidth);
+    appendInlinedFrom(R, Instr);
+    R << "; narrower operands allow it" << ore::setExtraArgs();
+    appendInlinedLoc(R, Instr);
+    return R;
+  });
+}
+
 bool CVPImpl::processUDivOrURem(BinaryOperator *Instr) {
   assert(Instr->getOpcode() == Instruction::UDiv ||
          Instr->getOpcode() == Instruction::URem);
@@ -1047,7 +1346,8 @@ bool CVPImpl::processUDivOrURem(BinaryOperator *Instr) {
   if (expandUDivOrURem(Instr, XCR, YCR))
     return true;
 
-  return narrowUDivOrURem(Instr, XCR, YCR);
+  return narrowUDivOrURem(Instr, XCR, YCR) ||
+         remarkNotNarrowed(ORE, Instr, XCR, YCR, *DT);
 }
 
 bool CVPImpl::processSRem(BinaryOperator *SDI, const ConstantRange &LCR,
@@ -1187,7 +1487,8 @@ bool CVPImpl::processSDivOrSRem(BinaryOperator *Instr) {
       return true;
   }
 
-  return narrowSDivOrSRem(Instr, LCR, RCR);
+  return narrowSDivOrSRem(Instr, LCR, RCR) ||
+         remarkSignUnknown(ORE, Instr, LCR, *DT);
 }
 
 bool CVPImpl::processAShr(BinaryOperator *SDI) {
@@ -1527,8 +1828,12 @@ CorrelatedValuePropagationPass::run(Function &F, FunctionAnalysisManager &AM) {
   DominatorTree *DT = &AM.getResult<DominatorTreeAnalysis>(F);
   TargetLibraryInfo *TLI = &AM.getResult<TargetLibraryAnalysis>(F);
   AssumptionCache *AC = &AM.getResult<AssumptionAnalysis>(F);
+  OptimizationRemarkEmitter *ORE =
+      OptimizationRemarkEmitter::allowExtraAnalysis(F, DEBUG_TYPE)
+          ? &AM.getResult<OptimizationRemarkEmitterAnalysis>(F)
+          : nullptr;
 
-  CVPImpl Impl(F, LVI, DT, {F.getDataLayout(), TLI, DT, AC});
+  CVPImpl Impl(F, LVI, DT, {F.getDataLayout(), TLI, DT, AC}, ORE);
   bool Changed = Impl.run();
 
   PreservedAnalyses PA;
