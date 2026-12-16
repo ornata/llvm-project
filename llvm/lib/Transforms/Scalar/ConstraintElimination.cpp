@@ -250,13 +250,16 @@ struct StackEntry {
   unsigned NumIn;
   unsigned NumOut;
   bool IsSigned = false;
+  /// The fact the entry's row was added for, or none for the other rows added
+  /// with it.
+  ConditionTy Fact;
   /// Variables that can be removed from the system once the stack entry gets
   /// removed.
   SmallVector<Value *, 2> ValuesToRelease;
 
   StackEntry(unsigned NumIn, unsigned NumOut, bool IsSigned,
-             SmallVector<Value *, 2> ValuesToRelease)
-      : NumIn(NumIn), NumOut(NumOut), IsSigned(IsSigned),
+             SmallVector<Value *, 2> ValuesToRelease, ConditionTy Fact = {})
+      : NumIn(NumIn), NumOut(NumOut), IsSigned(IsSigned), Fact(Fact),
         ValuesToRelease(std::move(ValuesToRelease)) {}
 };
 
@@ -477,9 +480,9 @@ public:
 
   /// Adds \p R, a constraint over the variables of its system followed by \p
   /// NewVariables, to that system, and pushes entries for its rows to \p
-  /// DFSInStack.
+  /// DFSInStack. The first entry records \p Fact.
   void addConstraint(const ConstraintTy &R, ArrayRef<Value *> NewVariables,
-                     unsigned NumIn, unsigned NumOut,
+                     ConditionTy Fact, unsigned NumIn, unsigned NumOut,
                      SmallVectorImpl<StackEntry> &DFSInStack);
 
 private:
@@ -2348,12 +2351,382 @@ static std::optional<bool> checkCondition(CmpInst::Predicate Pred, Value *A,
   return std::nullopt;
 }
 
+namespace {
+using ValueSet = SmallSetVector<Value *, 8>;
+
+struct MissedCheckReason {
+  enum KindTy {
+    NotImplied,
+  };
+  KindTy Kind = NotImplied;
+  bool Related = false;
+};
+
+struct KeptCheck {
+  const FactOrCheck &Entry;
+  CmpPredicate Pred;
+  Value *A;
+  Value *B;
+  const BasicBlock *FailBB;
+  ValueSet AVars, BVars, Vars;
+
+  KeptCheck(const FactOrCheck &Entry, CmpPredicate Pred, Value *A, Value *B,
+            const BasicBlock *FailBB)
+      : Entry(Entry), Pred(Pred), A(A), B(B), FailBB(FailBB) {}
+};
+
+struct CheckRemarkState {
+  OptimizationRemarkEmitter &ORE;
+  const DominatorTree &DT;
+  ArrayRef<FactOrCheck> WorkList;
+  SmallVectorImpl<StackEntry> &DFSInStack;
+  SmallPtrSet<const Instruction *, 8> Reported;
+
+  CheckRemarkState(OptimizationRemarkEmitter &ORE, const DominatorTree &DT,
+                   ArrayRef<FactOrCheck> WorkList,
+                   SmallVectorImpl<StackEntry> &DFSInStack)
+      : ORE(ORE), DT(DT), WorkList(WorkList), DFSInStack(DFSInStack) {}
+};
+} // namespace
+
+static std::unique_ptr<CheckRemarkState>
+makeCheckRemarkState(Function &F, OptimizationRemarkEmitter &ORE,
+                     const DominatorTree &DT, ArrayRef<FactOrCheck> WorkList,
+                     SmallVectorImpl<StackEntry> &DFSInStack) {
+  if (!OptimizationRemarkEmitter::allowExtraAnalysis(F, DEBUG_TYPE))
+    return nullptr;
+  return std::make_unique<CheckRemarkState>(ORE, DT, WorkList, DFSInStack);
+}
+
+/// \returns true if \p BB ends in a call that does not return to a cold
+/// function the module declares, such as a panic, a trap or a failed assert.
+static bool isRuntimeFailureBlock(const BasicBlock *BB) {
+  const Instruction *Term = BB->getTerminator();
+  if (!isa<UnreachableInst>(Term))
+    return false;
+  // A cold function the module defines may be the program's own error path,
+  // such as a usage message.
+  const auto *Call = dyn_cast_or_null<CallBase>(Term->getPrevNode());
+  const Function *Callee = Call ? Call->getCalledFunction() : nullptr;
+  return Callee && Callee->isDeclaration() && Callee->doesNotReturn() &&
+         Callee->hasFnAttribute(Attribute::Cold);
+}
+
+static std::optional<bool> getPassingResult(const CondBrInst &Br) {
+  bool FailsOnTrue = isRuntimeFailureBlock(Br.getSuccessor(0));
+  if (FailsOnTrue == isRuntimeFailureBlock(Br.getSuccessor(1)))
+    return std::nullopt;
+  return !FailsOnTrue;
+}
+
+static const DILocation *getOutermostLoc(const DILocation *Loc) {
+  while (Loc && Loc->getInlinedAt())
+    Loc = Loc->getInlinedAt();
+  return Loc;
+}
+
+static const DISubprogram *getInlinedFrom(const Instruction *I) {
+  const DILocation *Loc = I->getDebugLoc().get();
+  if (!Loc || !Loc->getInlinedAt())
+    return nullptr;
+  while (Loc->getInlinedAt()->getInlinedAt())
+    Loc = Loc->getInlinedAt();
+  const DISubprogram *SP = Loc->getScope()->getSubprogram();
+  return SP == Loc->getInlinedAt()->getScope()->getSubprogram() ? nullptr : SP;
+}
+
+/// \returns \p Name without its template arguments, which can run to hundreds
+/// of characters, unless that leaves nothing or an operator.
+static StringRef getShortName(StringRef Name) {
+  StringRef Short = Name.take_until([](char C) { return C == '<'; });
+  return Short.empty() || Short.ends_with("operator") ? Name : Short;
+}
+
+/// Given \p R, a remark about \p I, appends " (inlined from 'F')" if \p I comes
+/// from inlined code, where F is the function the outermost inlined call site
+/// inlined, without its template arguments.
+static void appendInlinedFrom(DiagnosticInfoOptimizationBase &R,
+                              const Instruction *I) {
+  const DISubprogram *SP = getInlinedFrom(I);
+  if (!SP)
+    return;
+  if (SP->getName().empty()) {
+    R << " (inlined code)";
+    return;
+  }
+  R << " (inlined from '" << ore::NV("Inlined", getShortName(SP->getName()))
+    << "')";
+}
+
+/// \returns a remark of type \p RemarkT named \p Name about \p I, reported at
+/// the outermost call site if \p I comes from inlined code.
+template <typename RemarkT>
+static RemarkT makeRemark(StringRef Name, const Instruction *I) {
+  if (!getInlinedFrom(I))
+    return RemarkT(DEBUG_TYPE, Name, I);
+  return RemarkT(
+      DEBUG_TYPE, Name,
+      DiagnosticLocation(DebugLoc(getOutermostLoc(I->getDebugLoc().get()))),
+      I->getParent());
+}
+
+static bool holdsValueIn(const DbgVariableRecord &DVR, const Value *V,
+                         const DILocation *InlinedAt, const DISubprogram *SP) {
+  // A record with an expression describes a value computed from its operand.
+  const DILocation *VarLoc = DVR.getDebugLoc().get();
+  return !DVR.isDbgDeclare() && DVR.getNumVariableLocationOps() == 1 &&
+         DVR.getVariableLocationOp(0) == V &&
+         DVR.getExpression()->getNumElements() == 0 && VarLoc &&
+         VarLoc->getInlinedAt() == InlinedAt &&
+         VarLoc->getScope()->getSubprogram() == SP &&
+         !DVR.getVariable()->isArtificial() &&
+         !DVR.getVariable()->getName().starts_with("$");
+}
+
+/// \returns the name of a variable that holds \p V at \p At in \p InSP, inlined
+/// at \p InlinedAt, as of the first record of each variable, or an empty name.
+static StringRef findVariableHolding(const Value *V, const Instruction *At,
+                                     const DominatorTree &DT,
+                                     const DILocation *InlinedAt,
+                                     const DISubprogram *InSP) {
+  SmallPtrSet<const DILocalVariable *, 8> Seen;
+  const BasicBlock *AtBB = At->getParent();
+  for (const DomTreeNode *Node = DT.getNode(AtBB); Node;
+       Node = Node->getIDom()) {
+    const BasicBlock *BB = Node->getBlock();
+    auto End = BB == AtBB ? std::next(At->getIterator()) : BB->end();
+    for (const Instruction &I : reverse(make_range(BB->begin(), End)))
+      for (const DbgVariableRecord &DVR :
+           reverse(filterDbgVars(I.getDbgRecordRange())))
+        if (Seen.insert(DVR.getVariable()).second &&
+            holdsValueIn(DVR, V, InlinedAt, InSP))
+          return DVR.getVariable()->getName();
+  }
+  return StringRef();
+}
+
+/// \returns the name of the variable holding \p V, or what it casts, at \p At,
+/// preferring one of \p At's function to one of code inlined there.
+static StringRef getVariableName(Value *V, const Instruction *At,
+                                 const DominatorTree &DT) {
+  const DILocation *AtLoc = At->getDebugLoc().get();
+  const DISubprogram *SP = At->getFunction()->getSubprogram();
+  if (!AtLoc || !SP)
+    return StringRef();
+  Value *Op;
+  if (match(V, m_CombineOr(m_ZExtOrSExt(m_Value(Op)), m_Trunc(m_Value(Op)))))
+    V = Op;
+  StringRef Name = findVariableHolding(V, At, DT, nullptr, SP);
+  if (!Name.empty() || !AtLoc->getInlinedAt())
+    return Name;
+  return findVariableHolding(V, At, DT, AtLoc->getInlinedAt(),
+                             AtLoc->getScope()->getSubprogram());
+}
+
+static std::string getOperandText(Value *V, bool Signed, const Instruction *At,
+                                  const DominatorTree &DT) {
+  if (auto *CI = dyn_cast<ConstantInt>(V))
+    return toString(CI->getValue(), 10, Signed && !CI->getValue().isZero());
+  return getVariableName(V, At, DT).str();
+}
+
+static StringRef getPredicateText(CmpInst::Predicate Pred) {
+  if (CmpInst::isEquality(Pred))
+    return Pred == CmpInst::ICMP_EQ ? "==" : "!=";
+  if (ICmpInst::isLT(Pred) || ICmpInst::isLE(Pred))
+    return CmpInst::isStrictPredicate(Pred) ? "<" : "<=";
+  return CmpInst::isStrictPredicate(Pred) ? ">" : ">=";
+}
+
+static std::string getConditionText(CmpInst::Predicate Pred, Value *A, Value *B,
+                                    const Instruction *At,
+                                    const DominatorTree &DT) {
+  if (!A->getType()->isIntegerTy())
+    return std::string();
+  bool Signed = CmpInst::isSigned(Pred);
+  std::string LHS = getOperandText(A, Signed, At, DT);
+  std::string RHS = getOperandText(B, Signed, At, DT);
+  if (LHS.empty() || RHS.empty() || LHS == RHS)
+    return std::string();
+  // x > -1 reads as x >= 0.
+  if (Pred == CmpInst::ICMP_SGT && match(B, m_AllOnes()))
+    return LHS + " >= 0";
+  return (LHS + " " + getPredicateText(Pred) + " " + RHS).str();
+}
+
+static std::string getConditionIR(CmpInst::Predicate Pred, Value *A, Value *B) {
+  std::string S;
+  raw_string_ostream OS(S);
+  OS << CmpInst::getPredicateName(Pred) << ' ';
+  A->printAsOperand(OS, /*PrintType=*/false);
+  OS << ", ";
+  B->printAsOperand(OS, /*PrintType=*/false);
+  return S;
+}
+
+static void collectVariables(Value *V, ConstraintInfo &Info, ValueSet &Vars) {
+  if (isa<Constant>(V))
+    return;
+  Vars.insert(V);
+  for (bool IsSigned : {false, true})
+    for (const DecompEntry &E :
+         decompose(V, Info, IsSigned, Info.getDataLayout()).Vars)
+      Vars.insert(E.Variable);
+}
+
+static bool mentionsAny(const ConditionTy &C, ConstraintInfo &Info,
+                        const ValueSet &Vars) {
+  ValueSet CVars;
+  collectVariables(C.Op0, Info, CVars);
+  collectVariables(C.Op1, Info, CVars);
+  return any_of(CVars, [&Vars](Value *V) { return Vars.contains(V); });
+}
+
+static SmallVector<ConditionTy, 4>
+getKnownFacts(const KeptCheck &C, ArrayRef<StackEntry> DFSInStack,
+              ConstraintInfo &Info, unsigned Max, bool &Related) {
+  SmallVector<ConditionTy, 4> Both;
+  SmallVector<ConditionTy, 4> One;
+  SmallDenseSet<std::pair<Value *, Value *>, 8> Seen;
+  for (const StackEntry &E : reverse(DFSInStack)) {
+    const ConditionTy &F = E.Fact;
+    if (F.Pred == CmpInst::BAD_ICMP_PREDICATE ||
+        !F.Op0->getType()->isIntOrPtrTy())
+      continue;
+    bool MentionsA = mentionsAny(F, Info, C.AVars);
+    bool MentionsB = mentionsAny(F, Info, C.BVars);
+    // A fact derived for the other system has the same operands.
+    if ((MentionsA || MentionsB) &&
+        Seen.insert(std::minmax(F.Op0, F.Op1)).second)
+      (MentionsA && MentionsB ? Both : One).push_back(F);
+  }
+  Related = !Both.empty();
+  append_range(Both, One);
+  if (Both.size() > Max)
+    Both.truncate(Max);
+  return Both;
+}
+
+static MissedCheckReason explainKeptCheck(const KeptCheck &C,
+                                          ConstraintInfo &Info,
+                                          CheckRemarkState &RS) {
+  MissedCheckReason Reason;
+  return Reason;
+}
+
+/// The most facts a remark prints; the rest go to its extra arguments.
+static constexpr unsigned MaxPrintedFacts = 2;
+
+/// Given \p R, appends \p FactTexts, as 'a', 'a' and 'b', or 'a', 'b' and more.
+static void appendFacts(DiagnosticInfoOptimizationBase &R,
+                        ArrayRef<std::string> FactTexts) {
+  for (auto [Idx, Text] : enumerate(FactTexts.take_front(MaxPrintedFacts)))
+    R << (Idx == 0                ? ""
+          : FactTexts.size() == 2 ? " and "
+                                  : ", ")
+      << "'" << ore::NV("Known", Text) << "'";
+  if (FactTexts.size() > MaxPrintedFacts)
+    R << " and more";
+}
+
+static OptimizationRemarkMissed
+buildCheckRemark(const KeptCheck &C, Instruction *Cmp, const Instruction *At,
+                 const MissedCheckReason &Reason, ArrayRef<ConditionTy> Facts,
+                 ArrayRef<std::string> FactTexts, const CheckRemarkState &RS) {
+  auto R = makeRemark<OptimizationRemarkMissed>("CheckNotRemoved", At);
+  R << "run-time check";
+  std::string CheckText = getConditionText(C.Pred, C.A, C.B, At, RS.DT);
+  if (!CheckText.empty())
+    R << " '" << ore::NV("Condition", CheckText) << "'";
+  R << " not removed: ";
+  switch (Reason.Kind) {
+  case MissedCheckReason::NotImplied:
+    R << (Reason.Related ? "known " : "only ");
+    appendFacts(R, FactTexts);
+    R << (Reason.Related
+              ? (FactTexts.size() == 1 ? " is not enough" : " are not enough")
+              : (FactTexts.size() == 1 ? " is known" : " are known"));
+    break;
+  }
+  appendInlinedFrom(R, At);
+  R << DiagnosticInfoOptimizationBase::setExtraArgs();
+  for (const std::string &Text : FactTexts.drop_front(
+           std::min<size_t>(FactTexts.size(), MaxPrintedFacts)))
+    R << ore::NV("Known", Text);
+  R << ore::NV("Check", Cmp)
+    << ore::NV("CheckIR", getConditionIR(C.Pred, C.A, C.B));
+  for (const ConditionTy &F : Facts)
+    R << ore::NV("Fact", getConditionIR(F.Pred, F.Op0, F.Op1));
+  R << ore::NV("Failure", C.FailBB->getTerminator()->getPrevNode());
+  return R;
+}
+
+static const CondBrInst *getCheckBranch(const FactOrCheck &Entry,
+                                        const Instruction *Cmp,
+                                        const DominatorTree &DT) {
+  if (Entry.Ty != FactOrCheck::EntryTy::UseCheck ||
+      !Cmp->getOperand(0)->getType()->isIntOrPtrTy())
+    return nullptr;
+  const auto *Br = dyn_cast<CondBrInst>(Entry.getContextInst());
+  if (!Br || Br->getCondition() != Cmp || !getPassingResult(*Br))
+    return nullptr;
+  // A loop's own condition, in its header or latch, is no check, even when
+  // the code after the loop fails.
+  const BasicBlock *BB = Br->getParent();
+  auto DominatesBB = [&](const BasicBlock *S) { return DT.dominates(S, BB); };
+  auto DominatedByBB = [&](const BasicBlock *P) { return DT.dominates(BB, P); };
+  if (any_of(successors(BB), DominatesBB) ||
+      any_of(predecessors(BB), DominatedByBB))
+    return nullptr;
+  return Br;
+}
+
+/// Given \p Entry, a use of `\p A \p Pred \p B` the pass could not decide,
+/// emits a missed remark if it is a run-time check.
+///
+/// \returns false, so a transform that gives up can return this call.
+static bool remarkCheckNotRemoved(CheckRemarkState *RS,
+                                  const FactOrCheck &Entry, CmpPredicate Pred,
+                                  Value *A, Value *B, Instruction *Cmp,
+                                  ConstraintInfo &Info) {
+  const CondBrInst *Br = RS ? getCheckBranch(Entry, Cmp, RS->DT) : nullptr;
+  if (!Br || !RS->Reported.insert(Cmp).second)
+    return false;
+  const Instruction *At = Cmp->getDebugLoc() ? Cmp : Br;
+  const DILocation *Loc = getOutermostLoc(At->getDebugLoc().get());
+  if (Loc && Loc->getLine() == 0)
+    return false;
+  bool Passing = *getPassingResult(*Br);
+  KeptCheck C(Entry, Passing ? Pred : CmpPredicate::getInverse(Pred), A, B,
+              Br->getSuccessor(Passing ? 1 : 0));
+  collectVariables(A, Info, C.AVars);
+  collectVariables(B, Info, C.BVars);
+  C.Vars.insert_range(C.AVars);
+  C.Vars.insert_range(C.BVars);
+  MissedCheckReason Reason = explainKeptCheck(C, Info, *RS);
+  SmallVector<ConditionTy, 4> Facts =
+      getKnownFacts(C, RS->DFSInStack, Info, 3, Reason.Related);
+  SmallVector<std::string, 4> FactTexts;
+  for (const ConditionTy &F : Facts) {
+    std::string Text = getConditionText(F.Pred, F.Op0, F.Op1, At, RS->DT);
+    if (!Text.empty())
+      FactTexts.push_back(Text);
+  }
+  if (Reason.Kind == MissedCheckReason::NotImplied && FactTexts.empty())
+    return false;
+  RS->ORE.emit([&] {
+    return buildCheckRemark(C, Cmp, At, Reason, Facts, FactTexts, *RS);
+  });
+  return false;
+}
+
 static bool checkAndReplaceCondition(
     CmpPredicate Pred, Value *A, Value *B, Instruction *CheckInst,
     ConstraintInfo &Info, unsigned NumIn, unsigned NumOut,
     Instruction *ContextInst, Module *ReproducerModule,
     ArrayRef<ReproducerEntry> ReproducerCondStack, DominatorTree &DT,
-    SmallVectorImpl<Instruction *> &ToRemove) {
+    SmallVectorImpl<Instruction *> &ToRemove, const FactOrCheck &Entry,
+    CheckRemarkState *RS) {
   auto ReplaceCmpWithConstant = [&](Instruction *CheckInst, bool IsTrue) {
     generateReproducer(CheckInst, ICmpInst::isSigned(Pred), ReproducerModule,
                        ReproducerCondStack, Info, DT);
@@ -2409,7 +2782,7 @@ static bool checkAndReplaceCondition(
             ICmpInst::getSignedPredicate(Pred), A, B, CheckInst, Info))
       return ReplaceCmpWithConstant(CheckInst, *ImpliedCondition);
 
-  return false;
+  return remarkCheckNotRemoved(RS, Entry, Pred, A, B, CheckInst, Info);
 }
 
 static bool checkAndReplaceMinMax(MinMaxIntrinsic *MinMax, ConstraintInfo &Info,
@@ -2636,12 +3009,14 @@ void ConstraintInfo::addFactImpl(CmpInst::Predicate Pred, Value *A, Value *B,
   }
   LLVM_DEBUG(dbgs() << "Adding '"; dumpUnpackedICmp(dbgs(), Pred, A, B);
              dbgs() << "'\n");
-  addConstraint(R, NewVariables, NumIn, NumOut, DFSInStack);
+  addConstraint(R, NewVariables, ConditionTy(Pred, A, B), NumIn, NumOut,
+                DFSInStack);
 }
 
 void ConstraintInfo::addConstraint(const ConstraintTy &R,
                                    ArrayRef<Value *> NewVariables,
-                                   unsigned NumIn, unsigned NumOut,
+                                   ConditionTy Fact, unsigned NumIn,
+                                   unsigned NumOut,
                                    SmallVectorImpl<StackEntry> &DFSInStack) {
   auto &CSToUse = getCS(R.IsSigned);
   bool Added = CSToUse.addRow(R.Coefficients, R.NumVars);
@@ -2665,8 +3040,8 @@ void ConstraintInfo::addConstraint(const ConstraintTy &R,
     dbgs() << "\n";
   });
 
-  DFSInStack.emplace_back(NumIn, NumOut, R.IsSigned,
-                          std::move(ValuesToRelease));
+  DFSInStack.emplace_back(NumIn, NumOut, R.IsSigned, std::move(ValuesToRelease),
+                          Fact);
 
   if (!R.IsSigned) {
     for (Value *V : NewVariables) {
@@ -2803,6 +3178,8 @@ static bool eliminateConstraints(Function &F, DominatorTree &DT, LoopInfo &LI,
   // Finally, process ordered worklist and eliminate implied conditions.
   SmallVector<StackEntry, 16> DFSInStack;
   SmallVector<ReproducerEntry> ReproducerCondStack;
+  std::unique_ptr<CheckRemarkState> RemarkState =
+      makeCheckRemarkState(F, ORE, DT, S.WorkList, DFSInStack);
   for (FactOrCheck &CB : S.WorkList) {
     // First, pop entries from the stack that are out-of-scope for CB. Remove
     // the corresponding entry from the constraint system.
@@ -2843,7 +3220,8 @@ static bool eliminateConstraints(Function &F, DominatorTree &DT, LoopInfo &LI,
       } else if (match(Inst, m_ICmpLike(Pred, m_Value(A), m_Value(B)))) {
         bool Simplified = checkAndReplaceCondition(
             Pred, A, B, Inst, Info, CB.NumIn, CB.NumOut, CB.getContextInst(),
-            ReproducerModule.get(), ReproducerCondStack, S.DT, ToRemove);
+            ReproducerModule.get(), ReproducerCondStack, S.DT, ToRemove, CB,
+            RemarkState.get());
         if (!Simplified &&
             match(CB.getContextInst(), m_LogicalOp(m_Value(), m_Value()))) {
           Simplified = checkOrAndOpImpliedByOther(
