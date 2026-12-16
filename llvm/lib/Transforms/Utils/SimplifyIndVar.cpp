@@ -15,9 +15,12 @@
 #include "llvm/Transforms/Utils/SimplifyIndVar.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
@@ -1106,6 +1109,9 @@ class WidenIV {
 
   bool UsePostIncrementRanges;
 
+  /// Receives missed remarks; with none, no remark is built.
+  OptimizationRemarkEmitter *ORE;
+
   // Statistics
   unsigned NumElimExt = 0;
   unsigned NumWidened = 0;
@@ -1175,7 +1181,8 @@ public:
 
   WidenIV(const WideIVInfo &WI, LoopInfo *LInfo, ScalarEvolution *SEv,
           DominatorTree *DTree, SmallVectorImpl<WeakTrackingVH> &DI,
-          bool HasGuards, bool UsePostIncrementRanges = true);
+          bool HasGuards, bool UsePostIncrementRanges = true,
+          OptimizationRemarkEmitter *ORE = nullptr);
 
   PHINode *createWideIV(SCEVExpander &Rewriter);
 
@@ -1210,6 +1217,8 @@ protected:
   bool widenWithVariantUse(NarrowIVDefUse DU);
 
   void pushNarrowIVUsers(Instruction *NarrowDef, Instruction *WideDef);
+
+  PHINode *remarkIVMayWrap();
 
 private:
   SmallVector<NarrowIVDefUse, 8> NarrowIVUsers;
@@ -1268,14 +1277,15 @@ static Instruction *getInsertPointForUses(Instruction *User, Value *Def,
 }
 
 WidenIV::WidenIV(const WideIVInfo &WI, LoopInfo *LInfo, ScalarEvolution *SEv,
-          DominatorTree *DTree, SmallVectorImpl<WeakTrackingVH> &DI,
-          bool HasGuards, bool UsePostIncrementRanges)
-      : OrigPhi(WI.NarrowIV), WideType(WI.WidestNativeType), LI(LInfo),
-        L(LI->getLoopFor(OrigPhi->getParent())), SE(SEv), DT(DTree),
-        HasGuards(HasGuards), UsePostIncrementRanges(UsePostIncrementRanges),
-        DeadInsts(DI) {
-    assert(L->getHeader() == OrigPhi->getParent() && "Phi must be an IV");
-    ExtendKindMap[OrigPhi] = WI.IsSigned ? ExtendKind::Sign : ExtendKind::Zero;
+                 DominatorTree *DTree, SmallVectorImpl<WeakTrackingVH> &DI,
+                 bool HasGuards, bool UsePostIncrementRanges,
+                 OptimizationRemarkEmitter *ORE)
+    : OrigPhi(WI.NarrowIV), WideType(WI.WidestNativeType), LI(LInfo),
+      L(LI->getLoopFor(OrigPhi->getParent())), SE(SEv), DT(DTree),
+      HasGuards(HasGuards), UsePostIncrementRanges(UsePostIncrementRanges),
+      ORE(ORE), DeadInsts(DI) {
+  assert(L->getHeader() == OrigPhi->getParent() && "Phi must be an IV");
+  ExtendKindMap[OrigPhi] = WI.IsSigned ? ExtendKind::Sign : ExtendKind::Zero;
 }
 
 Value *WidenIV::createExtendInst(Value *NarrowOper, Type *WideType,
@@ -2075,6 +2085,76 @@ void WidenIV::pushNarrowIVUsers(Instruction *NarrowDef, Instruction *WideDef) {
   }
 }
 
+/// Given \p Phi, the header phi of an affine induction variable of loop \p L,
+/// \returns its increment if that is an add of a loop-invariant step in the
+/// latch without the no-wrap flag \p NeedsNSW selects: nsw if set, else nuw.
+/// Otherwise \returns null.
+static BinaryOperator *getIncrementWithoutNoWrap(PHINode *Phi, const Loop *L,
+                                                 bool NeedsNSW) {
+  BasicBlock *Latch = L->getLoopLatch();
+  auto *Inc =
+      Latch ? dyn_cast<BinaryOperator>(Phi->getIncomingValueForBlock(Latch))
+            : nullptr;
+  if (!Inc || Inc->getOpcode() != Instruction::Add ||
+      !is_contained(Inc->operands(), Phi) ||
+      (NeedsNSW ? Inc->hasNoSignedWrap() : Inc->hasNoUnsignedWrap()))
+    return nullptr;
+  Value *Step = Inc->getOperand(Inc->getOperand(0) == Phi ? 1 : 0);
+  return L->isLoopInvariant(Step) ? Inc : nullptr;
+}
+
+/// \returns the name of the source variable that debug records say \p V holds
+/// in whole, or an empty name if there is none.
+static StringRef getSourceVariableName(Value *V) {
+  for (DbgVariableRecord *DVR : findDVRValues(V)) {
+    if (!DVR->getExpression()->isFragment())
+      return DVR->getVariable()->getName();
+  }
+  return {};
+}
+
+/// Given \p R, appends a name for the loop counter \p Phi: the source
+/// variable's if debug records give one.
+static void streamLoopCounter(DiagnosticInfoOptimizationBase &R, PHINode *Phi) {
+  StringRef Name = getSourceVariableName(Phi);
+  if (Name.empty()) {
+    R << "loop counter";
+    return;
+  }
+  R << "loop counter '" << ore::NV("Var", Name) << "'";
+}
+
+/// Given the narrow induction variable, a recurrence whose extension to the
+/// wide type is not a recurrence, emits a missed remark if its increment adds
+/// a loop-invariant step without the no-wrap flag the extension needs: nsw for
+/// a sign extension, nuw for a zero extension. With that flag the extension
+/// would be a recurrence, and the induction variable would be widened.
+///
+/// \returns null, so createWideIV can return this call.
+PHINode *WidenIV::remarkIVMayWrap() {
+  if (!ORE || !cast<SCEVAddRecExpr>(SE->getSCEV(OrigPhi))->isAffine())
+    return nullptr;
+  bool Signed = getExtendKind(OrigPhi) == ExtendKind::Sign;
+  BinaryOperator *Inc = getIncrementWithoutNoWrap(OrigPhi, L, Signed);
+  if (!Inc)
+    return nullptr;
+  ORE->emit([&] {
+    std::string WideBits = utostr(WideType->getIntegerBitWidth());
+    OptimizationRemarkMissed R(DEBUG_TYPE, "IVMayWrap", L->getStartLoc(),
+                               L->getHeader());
+    streamLoopCounter(R, OrigPhi);
+    R << " not widened from "
+      << ore::NV("NarrowBits", OrigPhi->getType()->getIntegerBitWidth())
+      << " to " << ore::NV("WideBits", WideType->getIntegerBitWidth())
+      << " bits: its increment may overflow; a " << WideBits
+      << "-bit counter would allow it" << ore::setExtraArgs()
+      << "for frontends: mark the " << ore::NV("Inst", Inc) << " "
+      << ore::NV("Flag", Signed ? "nsw" : "nuw");
+    return R;
+  });
+  return nullptr;
+}
+
 /// Process a single induction variable. First use the SCEVExpander to create a
 /// wide induction variable that evaluates to the same recurrence as the
 /// original narrow IV. Then use a worklist to forward traverse the narrow IV's
@@ -2100,7 +2180,7 @@ PHINode *WidenIV::createWideIV(SCEVExpander &Rewriter) {
   // Can the IV be extended outside the loop without overflow?
   AddRec = dyn_cast<SCEVAddRecExpr>(WideIVExpr);
   if (!AddRec || AddRec->getLoop() != L)
-    return nullptr;
+    return remarkIVMayWrap();
 
   // An AddRec must have loop-invariant operands. Since this AddRec is
   // materialized by a loop header phi, the expression cannot have any post-loop
@@ -2305,12 +2385,15 @@ void WidenIV::calculatePostIncRanges(PHINode *OrigPhi) {
   }
 }
 
-PHINode *llvm::createWideIV(const WideIVInfo &WI,
-    LoopInfo *LI, ScalarEvolution *SE, SCEVExpander &Rewriter,
-    DominatorTree *DT, SmallVectorImpl<WeakTrackingVH> &DeadInsts,
-    unsigned &NumElimExt, unsigned &NumWidened,
-    bool HasGuards, bool UsePostIncrementRanges) {
-  WidenIV Widener(WI, LI, SE, DT, DeadInsts, HasGuards, UsePostIncrementRanges);
+PHINode *llvm::createWideIV(const WideIVInfo &WI, LoopInfo *LI,
+                            ScalarEvolution *SE, SCEVExpander &Rewriter,
+                            DominatorTree *DT,
+                            SmallVectorImpl<WeakTrackingVH> &DeadInsts,
+                            unsigned &NumElimExt, unsigned &NumWidened,
+                            bool HasGuards, bool UsePostIncrementRanges,
+                            OptimizationRemarkEmitter *ORE) {
+  WidenIV Widener(WI, LI, SE, DT, DeadInsts, HasGuards, UsePostIncrementRanges,
+                  ORE);
   PHINode *WidePHI = Widener.createWideIV(Rewriter);
   NumElimExt = Widener.getNumElimExt();
   NumWidened = Widener.getNumWidened();

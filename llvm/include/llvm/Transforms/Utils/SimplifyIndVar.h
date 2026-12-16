@@ -27,6 +27,7 @@ class CastInst;
 class DominatorTree;
 class Loop;
 class LoopInfo;
+class OptimizationRemarkEmitter;
 class PHINode;
 class ScalarEvolution;
 class SCEVExpander;
@@ -80,12 +81,16 @@ struct WideIVInfo {
 
 /// Widen Induction Variables - Extend the width of an IV to cover its
 /// widest uses.
+///
+/// If \p ORE is set, it receives a missed remark for an IV left narrow because
+/// its increment may wrap.
 LLVM_ABI PHINode *createWideIV(const WideIVInfo &WI, LoopInfo *LI,
                                ScalarEvolution *SE, SCEVExpander &Rewriter,
                                DominatorTree *DT,
                                SmallVectorImpl<WeakTrackingVH> &DeadInsts,
                                unsigned &NumElimExt, unsigned &NumWidened,
-                               bool HasGuards, bool UsePostIncrementRanges);
+                               bool HasGuards, bool UsePostIncrementRanges,
+                               OptimizationRemarkEmitter *ORE = nullptr);
 
 } // end namespace llvm
 
