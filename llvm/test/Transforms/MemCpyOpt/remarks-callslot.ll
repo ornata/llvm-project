@@ -6,11 +6,17 @@
 
 target datalayout = "e-i64:64-f80:128-n8:16:32:64-S128"
 
-; REMARK: remark: callslot.c:12:8: copy of 'may_throw' result into '*out' not removed (Bytes=64); 'may_throw' not known to be nounwind
-; REMARK: remark: callslot.c:22:8: copy of 'slow' result not removed (Bytes=64); 'slow' not known to be willreturn
-; REMARK: remark: callslot.c:32:8: copy of 'keep' result not removed (Bytes=64); argument 1 of 'keep' not known to be captures(none)
-; REMARK: remark: callslot.c:42:8: copy of 'touchy' result not removed (Bytes=64); 'touchy' not known to be memory(argmem: readwrite)
-; REMARK: remark: callslot.c:52:8: copy of 'fill' result not removed (Bytes=64); destination not known to be align(16)
+; REMARK: remark: callslot.c:12:8: copy of 'may_throw' result into '*out' not removed: 'may_throw' may throw (Bytes=64); mark 'may_throw' __attribute__((nothrow))
+; REMARK: remark: callslot.c:22:8: copy of 'slow' result not removed: 'slow' may not return (Bytes=64); define 'slow' in this file or use LTO
+; REMARK: remark: callslot.c:32:8: copy of 'keep' result not removed: 'keep' may capture its result (Bytes=64); define 'keep' in this file or use LTO
+; REMARK: remark: callslot.c:42:8: copy of 'touchy' result not removed: 'touchy' may touch other memory (Bytes=64); define 'touchy' in this file or use LTO
+; REMARK: remark: callslot.c:82:8: copy of 'may_throw' result not removed: 'may_throw' may throw (Bytes=64); mark 'may_throw' noexcept
+; REMARK: remark: callslot.c:92:8: copy of 'slow' result not removed: 'slow' may not return (Bytes=64); define 'slow' in this crate
+; REMARK: remark: callslot.c:102:8: copy of 'fill' result not removed: the destination may be under-aligned (Bytes=64); frontend did not mark the destination align(16)
+; REMARK: remark: callslot.c:141:5: copy of 'may_throw' result not removed: 'may_throw' may throw (Bytes=64); mark 'may_throw' __attribute__((nothrow)) (inlined from 'helper')
+; REMARK: remark: callslot.c:112:8: copy of 'keep' result not removed: 'keep' may capture its result (Bytes=64); 'keep' is only declared here
+; REMARK: remark: callslot.c:902:8: copy of 'slow_defined' result not removed: 'slow_defined' may not return (Bytes=64); frontend did not mark it willreturn
+; REMARK: remark: callslot.c:122:8: copy of 'may_throw' result not removed: 'may_throw' may throw (Bytes=64); 'may_throw' is only declared here
 
 ; YAML-LABEL: Name: ResultCopyKept
 ; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 12, Column: 8 }
@@ -18,21 +24,44 @@ target datalayout = "e-i64:64-f80:128-n8:16:32:64-S128"
 ; YAML:       - Callee: may_throw
 ; YAML:       - Dest: out
 ; YAML:       - Bytes: '64'
+; YAML:       - NoUnwind: 'true'
 ; YAML-LABEL: Name: ResultCopyKept
 ; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 22, Column: 8 }
 ; YAML-NEXT:  Function: deref
+; YAML:       - WillReturn: 'true'
 ; YAML-LABEL: Name: ResultCopyKept
 ; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 32, Column: 8 }
 ; YAML-NEXT:  Function: captured
 ; YAML:       - Callee: keep
-; YAML:       - ArgNo: '1'
+; YAML:       - NoCapture: '1'
 ; YAML-LABEL: Name: ResultCopyKept
 ; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 42, Column: 8 }
 ; YAML-NEXT:  Function: modref
+; YAML:       - ArgMemOnly: 'true'
 ; YAML-LABEL: Name: ResultCopyKept
-; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 52, Column: 8 }
-; YAML-NEXT:  Function: align
-; YAML:       - Align: '16'
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 82, Column: 8 }
+; YAML-NEXT:  Function: cxx_unwind
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 92, Column: 8 }
+; YAML-NEXT:  Function: rust_deref
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 102, Column: 8 }
+; YAML-NEXT:  Function: rust_align
+; YAML:       - DestAlign: '16'
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 141, Column: 5 }
+; YAML-NEXT:  Function: inlined
+; YAML:       - Inlined: helper
+; YAML:       - InlinedLoc: 'callslot.c:12:8'
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 112, Column: 8 }
+; YAML-NEXT:  Function: swift_captured
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 902, Column: 8 }
+; YAML-NEXT:  Function: swift_defined_callee
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 122, Column: 8 }
+; YAML-NEXT:  Function: other_unwind
 
 declare void @may_throw(ptr nocapture writable sret([8 x i64]) align 8, i32) willreturn memory(argmem: readwrite)
 declare void @no_throw(ptr nocapture writable sret([8 x i64]) align 8, i32) nounwind willreturn memory(argmem: readwrite)
@@ -41,6 +70,7 @@ declare void @keep(ptr writable sret([8 x i64]) align 8, i32) nounwind willretur
 declare void @touchy(ptr nocapture writable sret([8 x i64]) align 8, i32) nounwind willreturn
 declare void @fill(ptr nocapture writable sret([8 x i64]) align 16, i32) nounwind willreturn memory(argmem: readwrite)
 declare void @opaque() memory(none)
+declare i32 @sscanf(ptr, ptr, ...)
 declare void @other()
 declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)
 
@@ -162,7 +192,98 @@ define i64 @silent_reused(ptr noalias nocapture writable dereferenceable(64) ali
   ret i64 %v
 }
 
-!llvm.dbg.cu = !{!0}
+; In C++ the caller or the callee can be `noexcept`.
+; IR-LABEL: @cxx_unwind(
+; IR:         call void @llvm.memcpy
+define void @cxx_unwind(ptr noalias nocapture writable dereferenceable(64) align 8 %out, i32 %x) !dbg !80 {
+  %tmp = alloca [8 x i64], align 8
+  call void @may_throw(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !81
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !82
+  ret void
+}
+
+; Rust has no attribute for this, but a definition of the callee would do.
+; IR-LABEL: @rust_deref(
+; IR:         call void @llvm.memcpy
+define void @rust_deref(ptr %out, i32 %x) !dbg !90 {
+  %tmp = alloca [8 x i64], align 8
+  call void @slow(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !91
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !92
+  ret void
+}
+
+; Nothing in Rust states the alignment of the destination.
+; IR-LABEL: @rust_align(
+; IR:         call void @llvm.memcpy
+define void @rust_align(ptr noalias nocapture writable dereferenceable(64) %out, i32 %x) !dbg !100 {
+  %tmp = alloca [8 x i64], align 16
+  call void @fill(ptr sret([8 x i64]) align 16 %tmp, i32 %x), !dbg !101
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 16 %tmp, i64 64, i1 false), !dbg !102
+  ret void
+}
+
+; The copy comes from a function inlined at line 141: the remark is there, and
+; names the function.
+; IR-LABEL: @inlined(
+; IR:         call void @llvm.memcpy
+define void @inlined(ptr noalias nocapture writable dereferenceable(64) align 8 %out, i32 %x) !dbg !140 {
+  %tmp = alloca [8 x i64], align 8
+  call void @may_throw(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !144
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !145
+  ret void
+}
+
+; Swift has no source attribute for any of these.
+; IR-LABEL: @swift_captured(
+; IR:         call void @llvm.memcpy
+define void @swift_captured(ptr noalias nocapture writable dereferenceable(64) align 8 %out, i32 %x) !dbg !110 {
+  %tmp = alloca [8 x i64], align 8
+  call void @keep(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !111
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !112
+  call void @other()
+  ret void
+}
+
+; A Swift callee that is only declared has nothing that the frontend could have
+; marked ("is only declared here", above); one with a body in the module does,
+; so the remark says the frontend did not mark it.
+define void @slow_defined(ptr nocapture writable sret([8 x i64]) align 8, i32) nounwind memory(argmem: readwrite) {
+  ret void
+}
+
+; IR-LABEL: @swift_defined_callee(
+; IR:         call void @llvm.memcpy
+define void @swift_defined_callee(ptr %out, i32 %x) !dbg !900 {
+  %tmp = alloca [8 x i64], align 8
+  call void @slow_defined(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !901
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !902
+  ret void
+}
+
+; A language the remark knows nothing about.
+; IR-LABEL: @other_unwind(
+; IR:         call void @llvm.memcpy
+define void @other_unwind(ptr noalias nocapture writable dereferenceable(64) align 8 %out, i32 %x) !dbg !120 {
+  %tmp = alloca [8 x i64], align 8
+  call void @may_throw(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !121
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !122
+  ret void
+}
+
+; C has no source attribute for the alignment of the destination.
+
+; A library function: no source change makes its definition visible.
+; IR-LABEL: @silent_libfunc(
+; IR:         load double
+define void @silent_libfunc(ptr noalias nocapture writable dereferenceable(8) align 8 %out, ptr %str, ptr %fmt) !dbg !130 {
+  %tmp = alloca double, align 8
+  %r = call i32 (ptr, ptr, ...) @sscanf(ptr %str, ptr %fmt, ptr %tmp), !dbg !131
+  %v = load double, ptr %tmp, align 8
+  store double %v, ptr %out, align 8, !dbg !132
+  ret void
+}
+
+!llvm.dbg.cu = !{!0, !200, !201, !202, !203}
 !llvm.module.flags = !{!3, !4}
 
 !0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
@@ -211,3 +332,33 @@ define i64 @silent_reused(ptr noalias nocapture writable dereferenceable(64) ali
 !70 = distinct !DISubprogram(name: "silent_reused", scope: !1, file: !1, line: 70, type: !5, spFlags: DISPFlagDefinition, unit: !0)
 !71 = !DILocation(line: 71, column: 3, scope: !70)
 !72 = !DILocation(line: 72, column: 8, scope: !70)
+!200 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: !1, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+!201 = distinct !DICompileUnit(language: DW_LANG_Rust, file: !1, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+!202 = distinct !DICompileUnit(language: DW_LANG_Swift, file: !1, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+!203 = distinct !DICompileUnit(language: DW_LANG_Fortran95, file: !1, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)
+!80 = distinct !DISubprogram(name: "cxx_unwind", scope: !1, file: !1, line: 80, type: !5, spFlags: DISPFlagDefinition, unit: !200)
+!81 = !DILocation(line: 81, column: 3, scope: !80)
+!82 = !DILocation(line: 82, column: 8, scope: !80)
+!90 = distinct !DISubprogram(name: "rust_deref", scope: !1, file: !1, line: 90, type: !5, spFlags: DISPFlagDefinition, unit: !201)
+!91 = !DILocation(line: 91, column: 3, scope: !90)
+!92 = !DILocation(line: 92, column: 8, scope: !90)
+!100 = distinct !DISubprogram(name: "rust_align", scope: !1, file: !1, line: 100, type: !5, spFlags: DISPFlagDefinition, unit: !201)
+!101 = !DILocation(line: 101, column: 3, scope: !100)
+!102 = !DILocation(line: 102, column: 8, scope: !100)
+!110 = distinct !DISubprogram(name: "swift_captured", scope: !1, file: !1, line: 110, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!111 = !DILocation(line: 111, column: 3, scope: !110)
+!112 = !DILocation(line: 112, column: 8, scope: !110)
+!120 = distinct !DISubprogram(name: "other_unwind", scope: !1, file: !1, line: 120, type: !5, spFlags: DISPFlagDefinition, unit: !203)
+!121 = !DILocation(line: 121, column: 3, scope: !120)
+!122 = !DILocation(line: 122, column: 8, scope: !120)
+!130 = distinct !DISubprogram(name: "silent_libfunc", scope: !1, file: !1, line: 130, type: !5, spFlags: DISPFlagDefinition, unit: !0)
+!131 = !DILocation(line: 131, column: 3, scope: !130)
+!132 = !DILocation(line: 132, column: 8, scope: !130)
+!900 = distinct !DISubprogram(name: "swift_defined_callee", scope: !1, file: !1, line: 900, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!901 = !DILocation(line: 901, column: 3, scope: !900)
+!902 = !DILocation(line: 902, column: 8, scope: !900)
+!140 = distinct !DISubprogram(name: "caller", scope: !1, file: !1, line: 140, type: !5, spFlags: DISPFlagDefinition, unit: !0)
+!141 = distinct !DISubprogram(name: "helper<int>", scope: !1, file: !1, line: 10, type: !5, spFlags: DISPFlagDefinition, unit: !0)
+!143 = !DILocation(line: 141, column: 5, scope: !140)
+!144 = !DILocation(line: 11, column: 3, scope: !141, inlinedAt: !143)
+!145 = !DILocation(line: 12, column: 8, scope: !141, inlinedAt: !143)

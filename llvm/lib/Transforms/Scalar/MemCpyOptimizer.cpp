@@ -839,6 +839,14 @@ static bool isCompilerGenerated(const Instruction *I) {
   return Loc && Loc->getLine() == 0;
 }
 
+/// \returns true if \p CB calls a library function that \p TLI recognizes, so
+/// no source change makes its definition visible.
+static bool callsLibraryFunction(const TargetLibraryInfo &TLI,
+                                 const CallBase &CB) {
+  LibFunc LF = TLI.getLibFunc(CB);
+  return LF != NotLibFunc && TLI.has(LF);
+}
+
 /// \returns the name of the function \p CB calls, as the source names it, or
 /// an empty string if \p CB does not call a known function, or only a mangled
 /// Swift symbol names it, which runs to hundreds of characters.
@@ -1371,11 +1379,80 @@ namespace {
 struct CallSlotAdvice {
   SmallVector<StringRef, 3> CalleeAttrs;
   SmallVector<StringRef, 3> DestAttrs;
-  SmallVector<unsigned, 2> CapturingArgs;
+  SmallVector<std::pair<unsigned, bool>, 2> CapturingArgs;
   bool FunctionNoUnwind = false;
   uint64_t DestAlign = 0;
 };
+
+/// The language the source of a function is in, as far as a remark about it
+/// can tell what the programmer may write.
+enum class SourceLang { C, CXX, Rust, Swift, Other };
+
+/// What a programmer can change to give the compiler a fact.
+enum class SourceLever {
+  /// Nothing in the source of the language states the fact.
+  None,
+  /// Declare the function that cannot throw `noexcept`, or the C spelling.
+  NoExcept,
+  /// Make the definition of the callee visible, so the compiler finds out.
+  Definition,
+  /// The frontend could state it, and the source cannot.
+  FrontendFact,
+};
 } // end anonymous namespace
+
+/// \returns the language that \p F is written in, from its debug info.
+static SourceLang getSourceLang(const Function &F) {
+  const DISubprogram *SP = F.getSubprogram();
+  if (!SP || !SP->getUnit())
+    return SourceLang::Other;
+  DISourceLanguageName Lang = SP->getUnit()->getSourceLanguage();
+  uint16_t Name;
+  if (Lang.hasVersionedName()) {
+    Name = Lang.getName();
+  } else if (auto Versioned =
+                 dwarf::toDW_LNAME(static_cast<dwarf::SourceLanguage>(
+                     Lang.getUnversionedName()))) {
+    Name = Versioned->first;
+  } else {
+    return SourceLang::Other;
+  }
+  switch (Name) {
+  case dwarf::DW_LNAME_C:
+  case dwarf::DW_LNAME_ObjC:
+    return SourceLang::C;
+  case dwarf::DW_LNAME_C_plus_plus:
+  case dwarf::DW_LNAME_ObjC_plus_plus:
+    return SourceLang::CXX;
+  case dwarf::DW_LNAME_Rust:
+    return SourceLang::Rust;
+  case dwarf::DW_LNAME_Swift:
+    return SourceLang::Swift;
+  default:
+    return SourceLang::Other;
+  }
+}
+
+/// Given \p Lang, whether the callee is only declared, and whether a fact is
+/// needed that no attribute of the callee states, \returns what the
+/// programmer can change to supply what \p Advice needs.
+static SourceLever chooseLever(SourceLang Lang, bool CalleeIsDeclared,
+                               bool NeedsOnlyNoUnwind, bool NeedsDest) {
+  bool CanFindOut = CalleeIsDeclared && !NeedsDest;
+  switch (Lang) {
+  case SourceLang::C:
+  case SourceLang::CXX:
+    return NeedsOnlyNoUnwind ? SourceLever::NoExcept
+           : CanFindOut      ? SourceLever::Definition
+                             : SourceLever::None;
+  case SourceLang::Rust:
+    return CanFindOut ? SourceLever::Definition : SourceLever::FrontendFact;
+  case SourceLang::Swift:
+  case SourceLang::Other:
+    return SourceLever::FrontendFact;
+  }
+  llvm_unreachable("unknown language");
+}
 
 /// Given \p C, whether the instructions between it and the copy always
 /// transfer execution and whether the destination is an argument, adds to
@@ -1433,30 +1510,177 @@ static void adviseCapture(const CallInst &C, const Value *Src,
   for (const Use &U : C.args())
     if (U->stripPointerCasts() == Src &&
         !C.doesNotCapture(C.getArgOperandNo(&U)))
-      Advice.CapturingArgs.push_back(C.getArgOperandNo(&U) + 1);
+      Advice.CapturingArgs.push_back(
+          {C.getArgOperandNo(&U) + 1,
+           C.paramHasAttr(C.getArgOperandNo(&U), Attribute::StructRet)});
 }
 
-/// \returns \p Attrs as a space-separated list, with \p Align as the
-/// argument of `align`.
-static std::string joinAttrs(ArrayRef<StringRef> Attrs, uint64_t Align) {
+/// Given \p R, a remark about a copy of a result of \p CalleeName, appends the
+/// facts that \p Advice names after ore::setExtraArgs(), each keyed by the
+/// attribute that states it, so a frontend author reads the key.
+static void appendFactArgs(OptimizationRemarkMissed &R, uint64_t Bytes,
+                           const CallSlotAdvice &Advice) {
+  R << ore::setExtraArgs();
+  if (is_contained(Advice.CalleeAttrs, "nounwind"))
+    R << ore::NV("NoUnwind", true);
+  if (is_contained(Advice.CalleeAttrs, "willreturn"))
+    R << ore::NV("WillReturn", true);
+  if (is_contained(Advice.CalleeAttrs, "memory(argmem: readwrite)"))
+    R << ore::NV("ArgMemOnly", true);
+  for (const auto &Arg : Advice.CapturingArgs)
+    R << ore::NV("NoCapture", Arg.first);
+  if (Advice.FunctionNoUnwind)
+    R << ore::NV("FunctionNoUnwind", true);
+  if (is_contained(Advice.DestAttrs, "writable"))
+    R << ore::NV("DestWritable", Bytes);
+  if (is_contained(Advice.DestAttrs, "noalias"))
+    R << ore::NV("DestNoAlias", true);
+  if (Advice.DestAlign)
+    R << ore::NV("DestAlign", Advice.DestAlign);
+}
+
+/// \returns the attributes in \p Advice for the destination that lead the
+/// clause naming them: `writable` makes `dereferenceable` and, here, `noalias`
+/// redundant to read.
+static std::string leadingDestAttrs(const CallSlotAdvice &Advice) {
+  bool Writable = is_contained(Advice.DestAttrs, "writable");
   std::string Text;
-  for (StringRef Attr : Attrs) {
-    if (!Text.empty())
-      Text += " ";
-    Text += Attr;
-    if (Attr == "align")
-      Text += "(" + std::to_string(Align) + ")";
+  for (StringRef Attr : Advice.DestAttrs) {
+    if (Attr == "dereferenceable" || (Writable && Attr == "noalias") ||
+        Attr == "align")
+      continue;
+    Text += (Text.empty() ? "" : " ") + Attr.str();
   }
+  if (Text.empty() && Advice.DestAlign)
+    Text = "align(" + std::to_string(Advice.DestAlign) + ")";
   return Text;
 }
 
+/// Given \p R, a remark about a copy of a call result, ends it with what the
+/// frontend did not state, the callee's first, from \p Advice.
+static void appendUnmarkedFact(OptimizationRemarkMissed &R,
+                               const CallSlotAdvice &Advice) {
+  R << "; frontend did not mark ";
+  if (Advice.CalleeAttrs.size() + Advice.CapturingArgs.size() > 1) {
+    // The reason before names them.
+    R << "it";
+  } else if (!Advice.CalleeAttrs.empty()) {
+    R << "it " << join(Advice.CalleeAttrs, " ");
+  } else if (!Advice.CapturingArgs.empty()) {
+    R << "argument " << ore::NV("ArgNo", Advice.CapturingArgs.front().first)
+      << " captures(none)";
+  } else if (Advice.FunctionNoUnwind) {
+    R << "this function nounwind";
+  } else {
+    R << "the destination " << leadingDestAttrs(Advice);
+  }
+}
+
+/// Given \p R, a remark about a copy of a result of \p C that stays, appends
+/// the one lever that \p Lever says the programmer of \p Lang has, to be
+/// ended by what \p AppendCallee appends where it names the callee.
+static void appendResultLever(OptimizationRemarkMissed &R, SourceLever Lever,
+                              SourceLang Lang, const CallSlotAdvice &Advice,
+                              bool CalleeIsDeclared,
+                              function_ref<void()> AppendCallee) {
+  switch (Lever) {
+  case SourceLever::NoExcept:
+    R << "; mark ";
+    if (is_contained(Advice.CalleeAttrs, "nounwind"))
+      AppendCallee();
+    else
+      R << "this function";
+    R << (Lang == SourceLang::CXX ? " noexcept" : " __attribute__((nothrow))");
+    return;
+  case SourceLever::Definition:
+    R << "; define ";
+    AppendCallee();
+    R << (Lang == SourceLang::Rust ? " in this crate"
+                                   : " in this file or use LTO");
+    return;
+  default:
+    break;
+  }
+  // A callee that the module only declares has nothing the frontend could
+  // have marked: its behavior is in another module, so say that, not that the
+  // frontend left a fact out. A callee with a body in the module is different,
+  // as the frontend knows what it does.
+  if (CalleeIsDeclared &&
+      (!Advice.CalleeAttrs.empty() || !Advice.CapturingArgs.empty())) {
+    R << "; ";
+    AppendCallee();
+    R << " is only declared here";
+    return;
+  }
+  appendUnmarkedFact(R, Advice);
+}
+
+/// \returns \p Parts as "a", "a or b" or "a, b or c".
+static std::string joinOr(ArrayRef<StringRef> Parts) {
+  std::string Text;
+  for (auto [I, Part] : enumerate(Parts))
+    Text += (I == 0 ? "" : I + 1 == Parts.size() ? " or " : ", ") + Part.str();
+  return Text;
+}
+
+/// Given \p R, a remark about a copy of a result that stays, appends why: what
+/// the compiler cannot tell about the callee, \p AppendCallee appending its
+/// name, the function and the destination, as \p Advice names it.
+static void appendResultReason(OptimizationRemarkMissed &R,
+                               const CallSlotAdvice &Advice,
+                               function_ref<void()> AppendCallee) {
+  SmallVector<StringRef, 4> Callee;
+  if (is_contained(Advice.CalleeAttrs, "nounwind"))
+    Callee.push_back("throw");
+  if (is_contained(Advice.CalleeAttrs, "willreturn"))
+    Callee.push_back("not return");
+  if (is_contained(Advice.CalleeAttrs, "memory(argmem: readwrite)"))
+    Callee.push_back("touch other memory");
+  if (!Advice.CapturingArgs.empty())
+    Callee.push_back("capture its result");
+  StringRef Sep = ": ";
+  if (!Callee.empty()) {
+    R << Sep;
+    AppendCallee();
+    R << " may " << joinOr(Callee);
+    Sep = "; ";
+  }
+  if (Advice.FunctionNoUnwind &&
+      !is_contained(Advice.CalleeAttrs, "nounwind")) {
+    R << Sep << "this function may throw";
+    Sep = "; ";
+  }
+  SmallVector<StringRef, 4> Dest;
+  if (is_contained(Advice.DestAttrs, "writable"))
+    Dest.push_back("not be writable");
+  else if (is_contained(Advice.DestAttrs, "noalias"))
+    Dest.push_back("be accessed through another pointer");
+  if (is_contained(Advice.DestAttrs, "dead_on_unwind"))
+    Dest.push_back("be read on unwind");
+  if (Advice.DestAlign)
+    Dest.push_back("be under-aligned");
+  if (!Dest.empty())
+    R << Sep << "the destination may " << joinOr(Dest);
+}
+
 /// Given \p Store, the copy of the result of \p C into \p Dest that stays, and
-/// \p Advice, emits a missed remark that names the attributes that would
-/// remove it.
+/// \p Advice, emits a missed remark that names the copy and the one change
+/// that the programmer of the source language has, if there is one.
 static void emitResultCopyKept(OptimizationRemarkEmitter &ORE,
                                const DominatorTree &DT, Instruction *Store,
                                Value *Dest, uint64_t Bytes, const CallInst &C,
                                const CallSlotAdvice &Advice) {
+  SourceLang Lang = getSourceLang(*Store->getFunction());
+  const Function *Callee = C.getCalledFunction();
+  SourceLever Lever =
+      chooseLever(Lang, Callee && Callee->isDeclaration(),
+                  Advice.CalleeAttrs.size() <= 1 && Advice.DestAttrs.empty() &&
+                      Advice.CapturingArgs.empty() &&
+                      all_of(Advice.CalleeAttrs,
+                             [](StringRef A) { return A == "nounwind"; }),
+                  !Advice.DestAttrs.empty());
+  if (Lever == SourceLever::None)
+    return;
   StringRef CalleeName = getCalleeName(C);
   ORE.emit([&] {
     OptimizationRemarkMissed R = makeMissedRemark("ResultCopyKept", Store);
@@ -1470,37 +1694,14 @@ static void emitResultCopyKept(OptimizationRemarkEmitter &ORE,
     AppendCallee();
     R << " result";
     appendVariable(R, Store, DT, "Dest", Dest, " into ", "");
-    R << " not removed (Bytes=" << ore::NV("Bytes", Bytes) << ")";
-    // The one fact to supply first: the callee's, then the function's, then
-    // the destination's.
-    if (!Advice.CalleeAttrs.empty()) {
-      R << "; ";
-      AppendCallee();
-      R << " not known to be " << joinAttrs(Advice.CalleeAttrs, 0);
-    } else if (Advice.FunctionNoUnwind) {
-      R << "; function not known to be nounwind";
-    } else if (!Advice.DestAttrs.empty()) {
-      R << "; destination not known to be "
-        << joinAttrs(Advice.DestAttrs, Advice.DestAlign);
-    } else if (!Advice.CapturingArgs.empty()) {
-      R << "; argument " << ore::NV("ArgNo", Advice.CapturingArgs.front())
-        << " of ";
-      AppendCallee();
-      R << " not known to be captures(none)";
-    }
+    R << " not removed";
+    appendResultReason(R, Advice, AppendCallee);
+    R << " (Bytes=" << ore::NV("Bytes", Bytes) << ")";
+    appendResultLever(R, Lever, Lang, Advice, Callee && Callee->isDeclaration(),
+                      AppendCallee);
     appendInlinedFrom(R, Store);
-    R << ore::setExtraArgs();
+    appendFactArgs(R, Bytes, Advice);
     appendInlinedLoc(R, Store);
-    if (!Advice.CalleeAttrs.empty())
-      R << ore::NV("CalleeAttrs", joinAttrs(Advice.CalleeAttrs, 0));
-    if (Advice.FunctionNoUnwind)
-      R << ore::NV("FunctionNoUnwind", true);
-    if (!Advice.DestAttrs.empty())
-      R << ore::NV("DestAttrs", joinAttrs(Advice.DestAttrs, Advice.DestAlign));
-    if (Advice.DestAlign)
-      R << ore::NV("Align", Advice.DestAlign);
-    for (unsigned ArgNo : Advice.CapturingArgs)
-      R << ore::NV("NoCaptureArg", ArgNo);
     return R;
   });
 }
@@ -1527,6 +1728,8 @@ bool MemCpyOptPass::remarkCallSlotKept(const std::optional<CallSlotQuery> &Slot,
     return false;
 
   CallInst *C = Replay.GetC();
+  if (callsLibraryFunction(*TLI, *C))
+    return false;
   auto Between =
       make_range(std::next(C->getIterator()), Replay.Store->getIterator());
   bool OthersTransfer = isGuaranteedToTransferExecutionToSuccessor(
@@ -2649,6 +2852,45 @@ bool MemCpyOptPass::lacksImmutArgLever(ImmutArgResult Lever, unsigned Assumed,
   return Missing && !(Assumed & (1u << static_cast<unsigned>(Lever)));
 }
 
+/// Given \p R, a remark that the copy passed to \p CalleeName stays because the
+/// compiler cannot tell that argument \p ArgNo (1-based) is \p Attr, appends
+/// what a programmer of \p Lang can change.
+static void appendImmutLever(DiagnosticInfoOptimizationBase &R, SourceLang Lang,
+                             StringRef CalleeName, bool CalleeIsDeclared,
+                             unsigned ArgNo, StringRef Attr) {
+  auto AppendCallee = [&] {
+    if (CalleeName.empty())
+      R << "the call";
+    else
+      R << "'" << ore::NV("Callee", CalleeName) << "'";
+  };
+  switch (Lang) {
+  case SourceLang::C:
+  case SourceLang::CXX:
+    R << "; define ";
+    AppendCallee();
+    R << " in this file or use LTO";
+    break;
+  case SourceLang::Rust:
+    R << "; pass the original instead of a copy";
+    break;
+  case SourceLang::Swift:
+  case SourceLang::Other:
+    // As for a copy of a result: a callee that is only declared has nothing
+    // that the frontend could have marked.
+    if (CalleeIsDeclared) {
+      R << "; ";
+      AppendCallee();
+      R << " is only declared here";
+      break;
+    }
+    R << "; frontend did not mark argument " << std::to_string(ArgNo) << " of ";
+    AppendCallee();
+    R << " " << Attr;
+    break;
+  }
+}
+
 /// Given \p R, a remark about a call, ends it with \p CalleeName in quotes, or
 /// "the call" if the callee has no name.
 static void appendCalleeName(DiagnosticInfoOptimizationBase &R,
@@ -2659,14 +2901,10 @@ static void appendCalleeName(DiagnosticInfoOptimizationBase &R,
     R << "'" << ore::NV("Callee", CalleeName) << "'";
 }
 
-/// Given \p R, an ArgumentCopyKept remark, adds as extra arguments the
-/// attributes that would let the copy go.
-static void appendNeededAttrs(DiagnosticInfoOptimizationBase &R,
-                              bool NeedsNoCapture, bool NeedsNoAlias) {
-  if (NeedsNoCapture)
-    R << ore::NV("NoCapture", true);
-  if (NeedsNoAlias)
-    R << ore::NV("NoAlias", true);
+/// \returns true if \p CB calls a function that is declared and not defined.
+static bool isDeclaredCallee(const CallBase &CB) {
+  const Function *Callee = CB.getCalledFunction();
+  return Callee && Callee->isDeclaration();
 }
 
 /// Given \p CB, a call that checkImmutArgument did not forward a copy into at
@@ -2686,29 +2924,37 @@ bool MemCpyOptPass::remarkImmutArgumentKept(CallBase &CB, unsigned ArgNo,
     Levers |= 1u << static_cast<unsigned>(Result);
     Result = checkImmutArgument(CB, ArgNo, MDep, Levers);
   }
-  if (Result != ImmutArgResult::Applicable || isCompilerGenerated(&CB))
+  if (Result != ImmutArgResult::Applicable || isCompilerGenerated(&CB) ||
+      callsLibraryFunction(*TLI, CB))
     return false;
 
   bool NeedsNoCapture =
       Levers & (1u << static_cast<unsigned>(ImmutArgResult::ArgCaptured));
-  bool NeedsNoAlias =
-      Levers & (1u << static_cast<unsigned>(ImmutArgResult::ArgMayBeModified));
+  SourceLang Lang = getSourceLang(*CB.getFunction());
+  bool CalleeIsDeclared = isDeclaredCallee(CB);
+  if ((Lang == SourceLang::C || Lang == SourceLang::CXX) && !CalleeIsDeclared)
+    return false;
   StringRef CalleeName = getCalleeName(CB);
+  StringRef Problem = NeedsNoCapture ? " may keep a pointer to it"
+                                     : " may change it through another pointer";
+  const char *Attr = NeedsNoCapture ? "captures(none)" : "noalias";
+  const char *ExtraKey = NeedsNoCapture ? "NoCapture" : "NoAlias";
   ORE->emit([&] {
     OptimizationRemarkMissed R = makeMissedRemark("ArgumentCopyKept", &CB);
     R << "copy";
     appendVariable(R, &CB, *DT, "Source", MDep->getSource(), " of ", "");
     R << " passed to ";
     appendCalleeName(R, CalleeName);
-    R << " not removed (Bytes="
+    R << " not removed: ";
+    appendCalleeName(R, CalleeName);
+    R << Problem << " (Bytes="
       << ore::NV("Bytes", cast<ConstantInt>(MDep->getLength())->getZExtValue())
-      << ", Arg=" << ore::NV("ArgNo", ArgNo + 1)
-      << "); argument not known to be "
-      << (NeedsNoCapture ? "captures(none)" : "noalias");
+      << ", Arg=" << ore::NV("ArgNo", ArgNo + 1) << ")";
+    appendImmutLever(R, Lang, CalleeName, CalleeIsDeclared, ArgNo + 1, Attr);
     appendInlinedFrom(R, &CB);
     R << ore::setExtraArgs();
     appendInlinedLoc(R, &CB);
-    appendNeededAttrs(R, NeedsNoCapture, NeedsNoAlias);
+    R << ore::NV(ExtraKey, true);
     return R;
   });
   return false;
