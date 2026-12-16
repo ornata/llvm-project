@@ -7611,6 +7611,42 @@ shouldBuildLookupTable(SwitchInst *SI, uint64_t TableSize,
              : LookupTableVerdict::TooSparse;
 }
 
+/// Given \p ORE and the switch \p SI, for which shouldBuildLookupTable rejected
+/// a table of \p TableSize entries with \p Verdict, emits a missed remark
+/// naming why.
+///
+/// \returns false, so a fold that gives up can return this call.
+static bool remarkNoLookupTable(OptimizationRemarkEmitter *ORE, SwitchInst *SI,
+                                uint64_t TableSize,
+                                LookupTableVerdict Verdict) {
+  switch (Verdict) {
+  case LookupTableVerdict::Build:
+  case LookupTableVerdict::SizeOverflow:
+    return false;
+  case LookupTableVerdict::IllegalType:
+    return missedFold(ORE, [&] {
+      return OptimizationRemarkMissed(DEBUG_TYPE, "SwitchTableType", SI)
+             << "switch lookup table not built: result type not legal "
+                "for the target"
+             << ore::setExtraArgs() << "; the table does not fit in a register";
+    });
+  case LookupTableVerdict::TooSparse:
+    return missedFold(ORE, [&] {
+      bool OptSize = SI->getFunction()->hasOptSize();
+      OptimizationRemarkMissed R(DEBUG_TYPE, "SwitchNotDense", SI);
+      R << "switch lookup table not built: too sparse (NumCases="
+        << ore::NV("NumCases", SI->getNumCases())
+        << ", TableSize=" << ore::NV("TableSize", TableSize) << ", MinDensity="
+        << ore::NV("MinDensityPercent", getMinSwitchDensityPercent(OptSize))
+        << "%)";
+      if (OptSize)
+        R << "; optimizing for size raises it";
+      return R;
+    });
+  }
+  llvm_unreachable("unknown LookupTableVerdict");
+}
+
 static bool shouldUseSwitchConditionAsTableIndex(
     ConstantInt &MinCaseVal, const ConstantInt &MaxCaseVal,
     bool HasDefaultResults, const SmallVector<Type *> &ResultTypes,
@@ -7709,13 +7745,38 @@ static void reuseTableCompare(
   }
 }
 
+/// Given \p ORE and the switch \p SI, which needs a lookup table that its
+/// function's "no-jump-tables" attribute or the target forbids, emits a missed
+/// remark saying so.
+///
+/// \returns false, so a fold that gives up can return this call.
+static bool remarkLookupTablesDisabled(OptimizationRemarkEmitter *ORE,
+                                       SwitchInst *SI) {
+  return missedFold(ORE, [&] {
+    return OptimizationRemarkMissed(DEBUG_TYPE, "SwitchTableDisabled", SI)
+           << "switch lookup table not built: \"no-jump-tables\" "
+              "attribute or the target forbids it";
+  });
+}
+
+/// Given \p ORE, the emitter for missed-fold remarks, and
+/// \p ConvertSwitchToLookupTable, \returns the emitter for
+/// simplifySwitchLookup's missed remarks: null in the runs that may not build
+/// lookup tables, since a later run decides.
+static OptimizationRemarkEmitter *
+switchTableRemarkEmitter(OptimizationRemarkEmitter *ORE,
+                         bool ConvertSwitchToLookupTable) {
+  return ConvertSwitchToLookupTable ? ORE : nullptr;
+}
+
 /// If the switch is only used to initialize one or more phi nodes in a common
 /// successor block with different constant values, replace the switch with
 /// lookup tables.
 static bool simplifySwitchLookup(SwitchInst *SI, IRBuilder<> &Builder,
                                  const DataLayout &DL,
                                  const TargetTransformInfo &TTI,
-                                 bool ConvertSwitchToLookupTable) {
+                                 bool ConvertSwitchToLookupTable,
+                                 OptimizationRemarkEmitter *MissedORE) {
   assert(SI->getNumCases() > 1 && "Degenerate switch?");
 
   BasicBlock *BB = SI->getParent();
@@ -7829,9 +7890,10 @@ static bool simplifySwitchLookup(SwitchInst *SI, IRBuilder<> &Builder,
       return false;
   }
 
-  if (shouldBuildLookupTable(SI, TableSize, TTI, DL, ResultTypes) !=
-      LookupTableVerdict::Build)
-    return false;
+  if (LookupTableVerdict Verdict =
+          shouldBuildLookupTable(SI, TableSize, TTI, DL, ResultTypes);
+      Verdict != LookupTableVerdict::Build)
+    return remarkNoLookupTable(MissedORE, SI, TableSize, Verdict);
 
   // Compute the table index value.
   Value *TableIndex;
@@ -7878,7 +7940,11 @@ static bool simplifySwitchLookup(SwitchInst *SI, IRBuilder<> &Builder,
     SwitchReplacement Replacement(*Fn->getParent(), TableSize, TableIndexOffset,
                                   ResultList, DefaultVal, DL, TTI, FuncName);
     if (!Replacement.isValid())
-      return false;
+      return missedFold(MissedORE, [&] {
+        return OptimizationRemarkMissed(DEBUG_TYPE, "SwitchTableConstant", SI)
+               << "switch lookup table not built: a result constant "
+                  "cannot be stored in one";
+      });
     PhiToReplacementMap.insert({PHI, Replacement});
   }
 
@@ -7896,7 +7962,7 @@ static bool simplifySwitchLookup(SwitchInst *SI, IRBuilder<> &Builder,
   if (AnyLookupTables &&
       (!TTI.shouldBuildLookupTables() ||
        Fn->getFnAttribute("no-jump-tables").getValueAsBool()))
-    return false;
+    return remarkLookupTablesDisabled(MissedORE, SI);
 
   // In the early optimization pipeline, disable formation of lookup tables,
   // bit maps and mask checks, as they may inhibit further optimization.
@@ -8739,8 +8805,10 @@ bool SimplifyCFGOpt::simplifySwitch(SwitchInst *SI, IRBuilder<> &Builder) {
   // the early optimization pipeline, as it may lose information or make the
   // resulting code harder to analyze.
   if (Options.ConvertSwitchToArithmetic || Options.ConvertSwitchToLookupTable)
-    if (simplifySwitchLookup(SI, Builder, DL, TTI,
-                             Options.ConvertSwitchToLookupTable))
+    if (simplifySwitchLookup(
+            SI, Builder, DL, TTI, Options.ConvertSwitchToLookupTable,
+            switchTableRemarkEmitter(missedFoldEmitter(Options),
+                                     Options.ConvertSwitchToLookupTable)))
       return requestResimplify();
 
   if (simplifySwitchOfPowersOfTwo(SI, Builder, DL, TTI))
