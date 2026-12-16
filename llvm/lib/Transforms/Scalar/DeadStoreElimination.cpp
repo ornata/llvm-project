@@ -55,6 +55,7 @@
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/AttributeMask.h"
@@ -3167,13 +3168,51 @@ static StringRef getObjectName(const Value *UO, const Instruction *At,
   return StringRef();
 }
 
+/// The languages whose remarks are worded for what their programmers can do.
+enum class SourceLang { Other, C, CXX, Rust, Swift };
+
+/// \returns the language of the source of the function that \p I is in.
+static SourceLang getSourceLang(const Instruction *I) {
+  const DISubprogram *SP = I->getFunction()->getSubprogram();
+  const DICompileUnit *CU = SP ? SP->getUnit() : nullptr;
+  if (!CU)
+    return SourceLang::Other;
+  switch (CU->getSourceLanguage().getName()) {
+  case dwarf::DW_LANG_C:
+  case dwarf::DW_LANG_C89:
+  case dwarf::DW_LANG_C99:
+  case dwarf::DW_LANG_C11:
+    return SourceLang::C;
+  case dwarf::DW_LANG_C_plus_plus:
+  case dwarf::DW_LANG_C_plus_plus_03:
+  case dwarf::DW_LANG_C_plus_plus_11:
+  case dwarf::DW_LANG_C_plus_plus_14:
+    return SourceLang::CXX;
+  case dwarf::DW_LANG_Rust:
+    return SourceLang::Rust;
+  case dwarf::DW_LANG_Swift:
+    return SourceLang::Swift;
+  default:
+    return SourceLang::Other;
+  }
+}
+
 /// \returns the name of the function that \p CB calls, as the programmer
-/// wrote it.
+/// wrote it: from debug info, or demangled, without its template arguments.
+/// \returns an empty string if that gives no readable name, such as for a
+/// mangled Swift symbol.
 static std::string getCalleeName(const CallBase *CB) {
   const Function *Callee = CB->getCalledFunction();
   if (const DISubprogram *SP = Callee->getSubprogram())
     return dropTemplateArgs(SP->getName()).str();
-  return dropTemplateArgs(demangle(Callee->getName())).str();
+  std::string Name = demangle(Callee->getName());
+  if (Name == Callee->getName() && StringRef(Name).starts_with("$"))
+    return std::string();
+  // Drop the hash that ends the demangled name of a Rust function.
+  size_t Hash = Name.rfind("::h");
+  if (Hash != std::string::npos && Name.size() - Hash == 19)
+    Name.resize(Hash);
+  return dropTemplateArgs(Name).str();
 }
 
 /// \returns true if \p Loc names a source line, which one that the compiler
@@ -3182,21 +3221,51 @@ static bool hasSourceLine(const DebugLoc &Loc) { return Loc && Loc.getLine(); }
 
 /// Given \p R, a remark about a write, after ore::setExtraArgs(), adds \p Loc
 /// under the key \p Key if it names a line.
-static void appendLocation(OptimizationRemarkMissed &R, StringRef Key,
+static void appendLocation(DiagnosticInfoOptimizationBase &R, StringRef Key,
                            const DebugLoc &Loc) {
   if (hasSourceLine(Loc))
     R << ore::NV(Key, Loc);
 }
 
-/// Given \p R, a remark about a write, appends "write to 'x' not removed: ",
-/// naming the variable 'x' that the write is to or through, if debug info
-/// names one.
-static void appendKeptWrite(OptimizationRemarkMissed &R, StringRef ObjectName,
-                            bool IsPointer) {
+/// \returns true if \p I is at the line of the return that ends its function,
+/// as the writes that the compiler adds at the closing brace are.
+static bool isAtReturn(const Instruction *I) {
+  const auto *Ret = dyn_cast<ReturnInst>(I->getParent()->getTerminator());
+  return Ret && hasSourceLine(Ret->getDebugLoc()) &&
+         hasSourceLine(I->getDebugLoc()) &&
+         I->getDebugLoc().getLine() == Ret->getDebugLoc().getLine();
+}
+
+/// \returns what to call the object \p UO that a write goes to or through when
+/// debug info names no variable for it.
+static StringRef describeObject(const Value *UO) {
+  if (isa<AllocaInst>(UO))
+    return " to a local variable";
+  if (isa<GlobalVariable>(UO))
+    return " to a global variable";
+  if (isa<Argument>(UO))
+    return " through a pointer argument";
+  return " through a pointer";
+}
+
+/// Given \p R, a remark about a write to or through \p UO, appends " to 'x'"
+/// or " through 'x'", naming the variable 'x' \p ObjectName if debug info
+/// names one, and otherwise the kind of object.
+static void appendObject(DiagnosticInfoOptimizationBase &R, const Value *UO,
+                         StringRef ObjectName) {
+  if (ObjectName.empty())
+    R << describeObject(UO);
+  else
+    R << (isa<AllocaInst, GlobalVariable>(UO) ? " to '" : " through '")
+      << ore::NV("Variable", ObjectName) << "'";
+}
+
+/// Given \p R, a remark about a write to or through \p UO, appends "write to
+/// 'x' not removed: ", with the object as appendObject says.
+static void appendKeptWrite(OptimizationRemarkMissed &R, const Value *UO,
+                            StringRef ObjectName) {
   R << "write";
-  if (!ObjectName.empty())
-    R << (IsPointer ? " through '" : " to '") << ore::NV("Variable", ObjectName)
-      << "'";
+  appendObject(R, UO, ObjectName);
   R << " not removed: ";
 }
 
@@ -3217,12 +3286,40 @@ static StringRef getKeptWriteRemarkName(DSEState::StopKind Kind) {
   llvm_unreachable("a write is only kept for a call or a limit");
 }
 
-/// Given \p R, appends why the call \p CB kept a write: that it may read it
-/// though it is not passed it, or may throw.
+/// Given \p R, appends why the call \p CB kept a write to \p UO in a function
+/// written in \p Lang: that it may read it though it is not passed it, or that
+/// it may throw, with what the language's programmers can do about it.
 static void appendCallReason(OptimizationRemarkMissed &R, bool IsRead,
-                             const CallBase *CB) {
-  R << "call to '" << ore::NV("Callee", getCalleeName(CB)) << "' "
-    << (IsRead ? "may read it" : "may throw or panic");
+                             const CallBase *CB, const Value *UO,
+                             SourceLang Lang) {
+  std::string Callee = getCalleeName(CB);
+  if (Callee.empty())
+    R << "a call";
+  else
+    R << "call to '" << ore::NV("Callee", Callee) << "'";
+  if (IsRead) {
+    R << " may read it";
+    if (isa<Argument>(UO))
+      R << "; keep it in a local and store once";
+    return;
+  }
+  switch (Lang) {
+  case SourceLang::CXX:
+    R << " may throw; mark the function noexcept";
+    break;
+  case SourceLang::C:
+    R << " may throw; mark the function __attribute__((nothrow))";
+    break;
+  case SourceLang::Rust:
+    R << " may panic";
+    break;
+  case SourceLang::Swift:
+    R << " may unwind; frontend did not mark it nounwind";
+    break;
+  case SourceLang::Other:
+    R << " may throw or panic";
+    break;
+  }
 }
 
 /// Given \p R, appends why a scan limit, if \p IsScan, or a path check limit
@@ -3253,10 +3350,10 @@ void DSEState::emitKeptWrite(const KeptWrite &K, Instruction *WriteI,
   ORE->emit([&] {
     auto R = makeRemark<OptimizationRemarkMissed>(
         getKeptWriteRemarkName(K.Kind), WriteI);
-    appendKeptWrite(R, getObjectName(UO, WriteI, DT),
-                    !isa<AllocaInst, GlobalVariable>(UO));
+    appendKeptWrite(R, UO, getObjectName(UO, WriteI, DT));
     if (CB)
-      appendCallReason(R, K.Kind == StopKind::Read, CB);
+      appendCallReason(R, K.Kind == StopKind::Read, CB, UO,
+                       getSourceLang(WriteI));
     else if (K.Kind == StopKind::ScanLimit)
       appendLimitReason(R, /*IsScan=*/true, Opts.dse_memoryssa_scanlimit,
                         K.Needed);
@@ -3265,8 +3362,11 @@ void DSEState::emitKeptWrite(const KeptWrite &K, Instruction *WriteI,
                         Opts.dse_memoryssa_path_check_limit, K.Needed);
     appendInlinedFrom(R, WriteI);
     R << ore::setExtraArgs();
-    if (K.Kind != StopKind::PathLimit)
+    // A write overwritten at the closing brace has no overwrite to point at.
+    if (K.Kind != StopKind::PathLimit && !isAtReturn(KillerI))
       appendLocation(R, "OverwriteLoc", KillerI->getDebugLoc());
+    if (K.Kind != StopKind::PathLimit && isAtReturn(KillerI))
+      R << ore::NV("OverwrittenBeforeReturn", true);
     if (CB)
       appendLocation(R, "CallLoc", CB->getDebugLoc());
     appendInlinedLoc(R, WriteI);

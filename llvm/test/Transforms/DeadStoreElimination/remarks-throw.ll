@@ -9,8 +9,8 @@
 ; call to a function that is only declared and is not a library function, and
 ; only when the call is the last obstacle: it does not also read the write.
 
-; REMARK: remark: throw.c:10:6: write through 'p' not removed: call to 'may_throw' may throw or panic
-; REMARK: remark: throw.c:16:5: write to 'g' not removed: call to 'may_throw_argmem' may throw or panic
+; REMARK: remark: throw.c:10:6: write through 'p' not removed: call to 'may_throw' may throw; mark the function __attribute__((nothrow))
+; REMARK: remark: throw.c:16:5: write to 'g' not removed: call to 'may_throw_argmem' may throw; mark the function __attribute__((nothrow))
 
 ; YAML-LABEL: --- !Missed
 ; YAML-NEXT:  Pass: dse
@@ -21,6 +21,7 @@
 ; YAML:       - Variable: p
 ; YAML:       - Callee: may_throw
 ; YAML:       - OverwriteLoc: 'throw.c:12:6'
+; YAML-NEXT:    DebugLoc: { File: throw.c, Line: 12, Column: 6 }
 ; YAML:       - CallLoc: 'throw.c:11:3'
 ; YAML-NEXT:    DebugLoc: { File: throw.c, Line: 11, Column: 3 }
 ; YAML-LABEL: --- !Missed
@@ -28,8 +29,7 @@
 ; YAML-NEXT:  Name: WriteVisibleOnThrow
 ; YAML-NEXT:  DebugLoc: { File: throw.c, Line: 16, Column: 5 }
 ; YAML-NEXT:  Function: global_throws
-; YAML:         - String: ' to '''
-; YAML-NEXT:    - Variable: g
+; YAML:       - Variable: g
 
 ; IR-LABEL: define void @arg_throws(
 ; IR:         store i32 1, ptr %p

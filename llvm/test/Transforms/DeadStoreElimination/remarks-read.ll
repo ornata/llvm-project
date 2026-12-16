@@ -10,7 +10,7 @@
 ; object out of the call's reach, and a call to a function that is only
 ; declared and is not a library function.
 
-; REMARK: remark: read.c:10:6: write through 'p' not removed: call to 'unrelated' may read it
+; REMARK: remark: read.c:10:6: write through 'p' not removed: call to 'unrelated' may read it; keep it in a local and store once
 ; REMARK: remark: read.c:36:5: write to 'x' not removed: call to 'unrelated' may read it
 
 ; YAML-LABEL: --- !Missed
@@ -19,27 +19,18 @@
 ; YAML-NEXT:  DebugLoc: { File: read.c, Line: 10, Column: 6 }
 ; YAML-NEXT:  Function: arg_unrelated
 ; YAML-NEXT:  Args:
-; YAML-NEXT:    - String: write
-; YAML-NEXT:    - String: ' through '''
-; YAML-NEXT:    - Variable: p
-; YAML-NEXT:    - String: ''''
-; YAML-NEXT:    - String: ' not removed: '
-; YAML-NEXT:    - String: 'call to '''
-; YAML-NEXT:    - Callee: unrelated
-; YAML-NEXT:    - String: ''' '
-; YAML-NEXT:    - String: may read it
-; YAML-NEXT:    - OverwriteLoc: 'read.c:12:6'
-; YAML-NEXT:      DebugLoc: { File: read.c, Line: 12, Column: 6 }
-; YAML-NEXT:    - CallLoc: 'read.c:11:3'
-; YAML-NEXT:      DebugLoc: { File: read.c, Line: 11, Column: 3 }
-; YAML-NEXT:  ...
+; YAML:       - Variable: p
+; YAML:       - Callee: unrelated
+; YAML:       - OverwriteLoc: 'read.c:12:6'
+; YAML-NEXT:    DebugLoc: { File: read.c, Line: 12, Column: 6 }
+; YAML:       - CallLoc: 'read.c:11:3'
+; YAML-NEXT:    DebugLoc: { File: read.c, Line: 11, Column: 3 }
 ; YAML-LABEL: --- !Missed
 ; YAML-NEXT:  Pass: dse
 ; YAML-NEXT:  Name: WriteReadByCall
 ; YAML-NEXT:  DebugLoc: { File: read.c, Line: 36, Column: 5 }
 ; YAML-NEXT:  Function: local_escaped
-; YAML:         - String: ' to '''
-; YAML-NEXT:    - Variable: x
+; YAML:       - Variable: x
 
 ; IR-LABEL: define void @arg_unrelated(
 ; IR:         store i32 1, ptr %p
