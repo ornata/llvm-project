@@ -2367,11 +2367,13 @@ struct MissedCheckReason {
   enum KindTy {
     NotImplied,
     KnownLater,
+    MayWrap,
   };
   KindTy Kind = NotImplied;
   bool Related = false;
   ConditionTy Later;
   const Instruction *LaterAt = nullptr;
+  Instruction *Wrapping = nullptr;
 };
 
 struct KeptCheck {
@@ -2760,11 +2762,122 @@ static bool findLaterFact(const KeptCheck &C, ConstraintInfo &Info,
   return false;
 }
 
+static std::optional<Decomposition>
+decomposeAssumingNoWrap(Instruction *I, ConstraintInfo &Info, bool IsSigned) {
+  const DataLayout &DL = Info.getDataLayout();
+  Value *Op0, *Op1;
+  WithOverflowInst *WO = nullptr;
+  if (match(I, m_ExtractValue<0>(m_WithOverflowInst(WO)))) {
+    Op0 = WO->getLHS();
+    Op1 = WO->getRHS();
+  } else if (match(I, m_CombineOr(m_ZExtOrSExt(m_Value(Op0)),
+                                  m_Trunc(m_Value(Op0))))) {
+    return decompose(Op0, Info, IsSigned, DL);
+  } else if (!match(I, m_BinOp(m_Value(Op0), m_Value(Op1)))) {
+    return std::nullopt;
+  }
+  bool IsSub = WO ? WO->getBinaryOp() == Instruction::Sub
+                  : I->getOpcode() == Instruction::Sub;
+  // An add of a negative constant is a subtract, also when unsigned.
+  Decomposition D = decompose(Op0, Info, IsSigned, DL);
+  if (IsSub ? D.sub(decompose(Op1, Info, IsSigned, DL))
+            : D.add(decompose(Op1, Info, IsSigned || match(Op1, m_Negative()),
+                              DL)))
+    return std::nullopt;
+  return D;
+}
+
+static bool mayWrapForRemark(Value *V, ConstraintInfo &Info, bool IsSigned) {
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || !I->getType()->isIntegerTy() ||
+      I->getType()->getIntegerBitWidth() > 64)
+    return false;
+  WithOverflowInst *WO = nullptr;
+  bool IsAddSub = match(
+      I, m_CombineOr(m_Add(m_Value(), m_Value()), m_Sub(m_Value(), m_Value())));
+  bool IsOverflowResult = match(I, m_ExtractValue<0>(m_WithOverflowInst(WO))) &&
+                          WO->getBinaryOp() != Instruction::Mul;
+  if (!IsAddSub && !IsOverflowResult && !isa<ZExtInst, SExtInst, TruncInst>(I))
+    return false;
+  // A constant beyond 32 bits makes a range test of the compiler's own, such
+  // as for a multiply that may overflow, not arithmetic in the source.
+  const APInt *C;
+  if (IsAddSub && match(I->getOperand(1), m_APInt(C)) && !C->isSignedIntN(32))
+    return false;
+  Decomposition D = decompose(V, Info, IsSigned, Info.getDataLayout());
+  return D.Offset == 0 && D.Vars.size() == 1 && D.Vars[0].Variable == V;
+}
+
+static bool isImpliedIfNoWrap(const KeptCheck &C, Instruction *I, bool IsSigned,
+                              ConstraintInfo &Info, CheckRemarkState &RS) {
+  std::optional<Decomposition> D = decomposeAssumingNoWrap(I, Info, IsSigned);
+  if (!D)
+    return false;
+  auto &Value2Index = Info.getValue2Index(IsSigned);
+  SmallVector<Value *> NewVariables;
+  RowTy Row =
+      getRowForLessEqual(Decomposition(I), *D, Value2Index, NewVariables);
+  if (Row.size() < 2)
+    return false;
+  unsigned NumV2I = Value2Index.size();
+  NewVariables.truncate(Row.back().Id > NumV2I ? Row.back().Id - NumV2I : 0);
+  ConstraintTy Link(std::move(Row), NumV2I + NewVariables.size(), IsSigned,
+                    /*IsEq=*/true, /*IsNe=*/false);
+  unsigned OldSize = RS.DFSInStack.size();
+  Info.addConstraint(Link, NewVariables, ConditionTy(), C.Entry.NumIn,
+                     C.Entry.NumOut, RS.DFSInStack);
+  bool Implied = isImpliedForRemark(C, Info);
+  popStackTo(Info, RS.DFSInStack, OldSize);
+  return Implied;
+}
+
+static constexpr unsigned MaxMayWrapTried = 4;
+
+/// \returns the variables of \p C and of the facts about them.
+static ValueSet collectRelatedValues(const KeptCheck &C, ConstraintInfo &Info,
+                                     const CheckRemarkState &RS) {
+  ValueSet Values(C.Vars);
+  for (const StackEntry &E : reverse(RS.DFSInStack))
+    if (E.Fact.Pred != CmpInst::BAD_ICMP_PREDICATE &&
+        mentionsAny(E.Fact, Info, C.Vars)) {
+      collectVariables(E.Fact.Op0, Info, Values);
+      collectVariables(E.Fact.Op1, Info, Values);
+    }
+  return Values;
+}
+
+/// Sets \p Reason and \returns true if \p C would be implied were a value it,
+/// or a fact about its values, depends on unable to wrap around.
+static bool findMayWrap(const KeptCheck &C, ConstraintInfo &Info,
+                        CheckRemarkState &RS, MissedCheckReason &Reason) {
+  SmallVector<bool, 2> Systems;
+  if (!CmpInst::isSigned(C.Pred))
+    Systems.push_back(false);
+  if (CmpInst::isSigned(C.Pred) || C.Pred.hasSameSign())
+    Systems.push_back(true);
+  ValueSet Values = collectRelatedValues(C, Info, RS);
+  unsigned Tried = 0;
+  for (Value *V : Values)
+    for (bool IsSigned : Systems) {
+      if (Tried == MaxMayWrapTried || !mayWrapForRemark(V, Info, IsSigned))
+        continue;
+      ++Tried;
+      if (isImpliedIfNoWrap(C, cast<Instruction>(V), IsSigned, Info, RS)) {
+        Reason.Kind = MissedCheckReason::MayWrap;
+        Reason.Wrapping = cast<Instruction>(V);
+        return true;
+      }
+    }
+  return false;
+}
+
 static MissedCheckReason explainKeptCheck(const KeptCheck &C,
                                           ConstraintInfo &Info,
                                           CheckRemarkState &RS) {
   MissedCheckReason Reason;
   if (findLaterFact(C, Info, RS, Reason))
+    return Reason;
+  if (findMayWrap(C, Info, RS, Reason))
     return Reason;
   return Reason;
 }
@@ -2833,6 +2946,92 @@ static void appendLaterLoc(OptimizationRemarkMissed &R,
     R << ore::NV("LaterLoc", DebugLoc(LaterLoc));
 }
 
+static std::string getMayWrapText(Instruction *I, const DominatorTree &DT) {
+  Value *Op0, *Op1;
+  WithOverflowInst *WO = nullptr;
+  bool IsSub;
+  if (match(I, m_ExtractValue<0>(m_WithOverflowInst(WO)))) {
+    Op0 = WO->getLHS();
+    Op1 = WO->getRHS();
+    IsSub = WO->getBinaryOp() == Instruction::Sub;
+  } else if (match(I, m_BinOp(m_Value(Op0), m_Value(Op1)))) {
+    IsSub = I->getOpcode() == Instruction::Sub;
+  } else {
+    return std::string();
+  }
+  bool Signed = WO && WO->isSigned();
+  std::string LHS = getOperandText(Op0, Signed, I, DT);
+  const APInt *C;
+  if (!IsSub && match(Op1, m_APInt(C)) && C->isNegative())
+    return LHS.empty() ? LHS : LHS + " - " + toString(-*C, 10, /*Signed=*/true);
+  std::string RHS = getOperandText(Op1, Signed, I, DT);
+  if (LHS.empty() || RHS.empty())
+    return std::string();
+  return LHS + (IsSub ? " - " : " + ") + RHS;
+}
+
+/// Given \p R, appends why \p Reason's value, if it could not wrap around,
+/// would let the compiler remove the check.
+static void appendMayWrap(OptimizationRemarkMissed &R,
+                          const MissedCheckReason &Reason,
+                          const CheckRemarkState &RS) {
+  std::string WrapText = getMayWrapText(Reason.Wrapping, RS.DT);
+  if (WrapText.empty())
+    R << "a value it depends on";
+  else
+    R << "'" << ore::NV("MayWrapText", WrapText) << "'";
+  R << " may wrap";
+  const DISubprogram *Inlined = getInlinedFrom(Reason.Wrapping);
+  if (Inlined && (RS.Lang == SourceLang::Rust || RS.Lang == SourceLang::Swift))
+    R << " (in '" << ore::NV("MayWrapIn", getShortName(Inlined->getName()))
+      << "')";
+}
+
+/// \returns what to test first to remove \p C: its condition \p CheckText in
+/// quotes, or else, if exactly one of its operands is named, that operand
+/// "against its bound", as in a bounds check of an index, or else "its
+/// condition".
+static std::string getCheckSubject(const KeptCheck &C, StringRef CheckText,
+                                   const Instruction *At,
+                                   const DominatorTree &DT) {
+  if (!CheckText.empty())
+    return "'" + CheckText.str() + "'";
+  bool Signed = CmpInst::isSigned(C.Pred);
+  std::string LHS = getOperandText(C.A, Signed, At, DT);
+  std::string RHS = getOperandText(C.B, Signed, At, DT);
+  if (LHS.empty() != RHS.empty())
+    return "'" + (LHS.empty() ? RHS : LHS) + "' against its bound";
+  return "its condition";
+}
+
+/// Given \p R, appends what the source can do about the value that \p Reason
+/// says may wrap: test the check's condition first, which removes the check
+/// outright, where the language's overflow checks only trade it for another.
+static void appendMayWrapLever(OptimizationRemarkMissed &R,
+                               const MissedCheckReason &Reason, StringRef What,
+                               const CheckRemarkState &RS) {
+  const DISubprogram *Inlined = getInlinedFrom(Reason.Wrapping);
+  if (RS.Lang == SourceLang::Other ||
+      (Inlined &&
+       (RS.Lang == SourceLang::Rust || RS.Lang == SourceLang::Swift)))
+    return;
+  R << "; test " << What << " first";
+  if (RS.Lang == SourceLang::Swift)
+    R << "; '+' instead of '&+' trades it for a trap";
+  else if (RS.Lang == SourceLang::Rust)
+    R << "; -C overflow-checks=on trades it for an overflow check";
+}
+
+/// Given \p R, appends what \p RS.Lang's overflow checks cost, or what else
+/// would remove the check, as extra arguments.
+static void appendMayWrapNote(OptimizationRemarkMissed &R,
+                              const CheckRemarkState &RS) {
+  if (RS.Lang == SourceLang::Rust)
+    R << "-C overflow-checks=on adds overflow checks to the whole crate";
+  else if (RS.Lang == SourceLang::C || RS.Lang == SourceLang::CPlusPlus)
+    R << "__builtin_assume that it cannot wrap would also remove the check";
+}
+
 /// Given \p R, a CheckNotRemoved remark about the check at \p At, appends why
 /// the check was kept.
 static void appendReason(OptimizationRemarkMissed &R,
@@ -2850,6 +3049,9 @@ static void appendReason(OptimizationRemarkMissed &R,
   case MissedCheckReason::KnownLater:
     appendKnownLater(R, Reason, At, RS);
     break;
+  case MissedCheckReason::MayWrap:
+    appendMayWrap(R, Reason, RS);
+    break;
   }
 }
 
@@ -2860,7 +3062,8 @@ static void appendCheckExtraArgs(OptimizationRemarkMissed &R,
                                  const Instruction *At,
                                  const MissedCheckReason &Reason,
                                  ArrayRef<ConditionTy> Facts,
-                                 ArrayRef<std::string> FactTexts) {
+                                 ArrayRef<std::string> FactTexts,
+                                 const CheckRemarkState &RS) {
   R << DiagnosticInfoOptimizationBase::setExtraArgs();
   // The facts the line did not print.
   size_t Printed =
@@ -2875,6 +3078,10 @@ static void appendCheckExtraArgs(OptimizationRemarkMissed &R,
   if (Reason.LaterAt) {
     R << ore::NV("LaterCheck", Reason.LaterAt);
     appendLaterLoc(R, Reason, At);
+  }
+  if (Reason.Wrapping) {
+    R << ore::NV("MayWrap", Reason.Wrapping);
+    appendMayWrapNote(R, RS);
   }
   R << ore::NV("Failure", C.FailBB->getTerminator()->getPrevNode());
 }
@@ -2891,9 +3098,11 @@ buildCheckRemark(const KeptCheck &C, Instruction *Cmp, const Instruction *At,
   R << " not removed: ";
   appendReason(R, Reason, FactTexts, At, RS);
   appendInlinedFrom(R, At);
+  if (Reason.Kind == MissedCheckReason::MayWrap)
+    appendMayWrapLever(R, Reason, getCheckSubject(C, CheckText, At, RS.DT), RS);
   if (Reason.Kind == MissedCheckReason::KnownLater)
     appendKnownLaterLever(R, Reason, At, RS);
-  appendCheckExtraArgs(R, C, Cmp, At, Reason, Facts, FactTexts);
+  appendCheckExtraArgs(R, C, Cmp, At, Reason, Facts, FactTexts, RS);
   return R;
 }
 
