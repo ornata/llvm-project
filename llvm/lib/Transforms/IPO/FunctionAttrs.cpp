@@ -2457,6 +2457,50 @@ static void remarkLoopMayNotEnd(OptimizationRemarkEmitter &ORE,
   });
 }
 
+/// The attributes of a function that a remark reports when the pass infers
+/// them.
+struct InferredAttrs {
+  bool NoUnwind;
+  bool WillReturn;
+};
+
+/// \returns the attributes of each function of \p SCCNodes, in order.
+static SmallVector<InferredAttrs, 1>
+getInferredAttrs(const SCCNodeSet &SCCNodes) {
+  SmallVector<InferredAttrs, 1> Attrs;
+  for (const Function *F : SCCNodes)
+    Attrs.push_back({F->doesNotThrow(), F->willReturn()});
+  return Attrs;
+}
+
+/// Given \p SCCNodes, an SCC that has been through every inference, and
+/// \p Before, the attributes that its functions had before, emits a passed
+/// remark for each attribute that a function has now and did not have before.
+static void remarkInferredAttrs(const SCCNodeSet &SCCNodes,
+                                ArrayRef<InferredAttrs> Before,
+                                OREGetterT OREGetter) {
+  for (auto [Node, Old] : zip_equal(SCCNodes, Before)) {
+    Function &F = *Node;
+    OptimizationRemarkEmitter *ORE = OREGetter(F);
+    if (!ORE)
+      continue;
+    bool NowNoUnwind = !Old.NoUnwind && F.doesNotThrow();
+    bool NowWillReturn = !Old.WillReturn && F.willReturn();
+    if (NowNoUnwind)
+      ORE->emit([&] {
+        return OptimizationRemark(DEBUG_TYPE, "NoUnwind", &F)
+               << "'" << ore::NV("Function", shortName(getSourceName(F)))
+               << "' marked nounwind";
+      });
+    if (NowWillReturn)
+      ORE->emit([&] {
+        return OptimizationRemark(DEBUG_TYPE, "WillReturn", &F)
+               << "'" << ore::NV("Function", shortName(getSourceName(F)))
+               << "' marked willreturn";
+      });
+  }
+}
+
 /// Given \p SCCNodes, an SCC that has been through every inference, emits a
 /// missed remark for each attribute that its only function lacks because of
 /// one thing a programmer can change.
@@ -2515,6 +2559,7 @@ deriveAttrsInPostOrder(ArrayRef<Function *> Functions, AARGetterT &&AARGetter,
     return Changed;
   }
 
+  SmallVector<InferredAttrs, 1> Before = getInferredAttrs(Nodes.SCCNodes);
   addArgumentReturnedAttrs(Nodes.SCCNodes, Changed);
   addMemoryAttrs(Nodes.SCCNodes, AARGetter, Changed);
   addArgumentAttrs(Opts, Nodes.SCCNodes, Changed, /*SkipInitializes=*/false);
@@ -2537,6 +2582,7 @@ deriveAttrsInPostOrder(ArrayRef<Function *> Functions, AARGetterT &&AARGetter,
       if (inferAttributesFromOthers(*F))
         Changed.insert(F);
 
+  remarkInferredAttrs(Nodes.SCCNodes, Before, OREGetter);
   if (ReportMissed)
     remarkMissedAttrs(Opts, Nodes.SCCNodes, OREGetter, TLIGetter);
   return Changed;
