@@ -29,6 +29,7 @@
 #include "llvm/Analysis/ScalarEvolutionPatternMatch.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/Dominators.h"
@@ -2351,15 +2352,26 @@ static std::optional<bool> checkCondition(CmpInst::Predicate Pred, Value *A,
   return std::nullopt;
 }
 
+static void
+removeEntryFromStack(const StackEntry &E, ConstraintInfo &Info,
+                     Module *ReproducerModule,
+                     SmallVectorImpl<ReproducerEntry> &ReproducerCondStack,
+                     SmallVectorImpl<StackEntry> &DFSInStack);
+
 namespace {
+enum class SourceLang { Other, C, CPlusPlus, Rust, Swift };
+
 using ValueSet = SmallSetVector<Value *, 8>;
 
 struct MissedCheckReason {
   enum KindTy {
     NotImplied,
+    KnownLater,
   };
   KindTy Kind = NotImplied;
   bool Related = false;
+  ConditionTy Later;
+  const Instruction *LaterAt = nullptr;
 };
 
 struct KeptCheck {
@@ -2380,14 +2392,40 @@ struct CheckRemarkState {
   const DominatorTree &DT;
   ArrayRef<FactOrCheck> WorkList;
   SmallVectorImpl<StackEntry> &DFSInStack;
+  SourceLang Lang;
   SmallPtrSet<const Instruction *, 8> Reported;
 
   CheckRemarkState(OptimizationRemarkEmitter &ORE, const DominatorTree &DT,
                    ArrayRef<FactOrCheck> WorkList,
-                   SmallVectorImpl<StackEntry> &DFSInStack)
-      : ORE(ORE), DT(DT), WorkList(WorkList), DFSInStack(DFSInStack) {}
+                   SmallVectorImpl<StackEntry> &DFSInStack, SourceLang Lang)
+      : ORE(ORE), DT(DT), WorkList(WorkList), DFSInStack(DFSInStack),
+        Lang(Lang) {}
 };
 } // namespace
+
+static SourceLang getSourceLang(const Function &F) {
+  const DISubprogram *SP = F.getSubprogram();
+  if (!SP || !SP->getUnit())
+    return SourceLang::Other;
+  DISourceLanguageName Name = SP->getUnit()->getSourceLanguage();
+  std::optional<dwarf::SourceLanguage> Lang =
+      Name.hasVersionedName()
+          ? dwarf::toDW_LANG(
+                static_cast<dwarf::SourceLanguageName>(Name.getName()),
+                Name.getVersion())
+          : static_cast<dwarf::SourceLanguage>(Name.getUnversionedName());
+  if (!Lang)
+    return SourceLang::Other;
+  if (*Lang == dwarf::DW_LANG_Rust)
+    return SourceLang::Rust;
+  if (*Lang == dwarf::DW_LANG_Swift)
+    return SourceLang::Swift;
+  if (dwarf::isCPlusPlus(*Lang))
+    return SourceLang::CPlusPlus;
+  if (dwarf::isC(*Lang))
+    return SourceLang::C;
+  return SourceLang::Other;
+}
 
 static std::unique_ptr<CheckRemarkState>
 makeCheckRemarkState(Function &F, OptimizationRemarkEmitter &ORE,
@@ -2395,7 +2433,8 @@ makeCheckRemarkState(Function &F, OptimizationRemarkEmitter &ORE,
                      SmallVectorImpl<StackEntry> &DFSInStack) {
   if (!OptimizationRemarkEmitter::allowExtraAnalysis(F, DEBUG_TYPE))
     return nullptr;
-  return std::make_unique<CheckRemarkState>(ORE, DT, WorkList, DFSInStack);
+  return std::make_unique<CheckRemarkState>(ORE, DT, WorkList, DFSInStack,
+                                            getSourceLang(F));
 }
 
 /// \returns true if \p BB ends in a call that does not return to a cold
@@ -2483,8 +2522,9 @@ static bool holdsValueIn(const DbgVariableRecord &DVR, const Value *V,
          !DVR.getVariable()->getName().starts_with("$");
 }
 
-/// \returns the name of a variable that holds \p V at \p At in \p InSP, inlined
-/// at \p InlinedAt, as of the first record of each variable, or an empty name.
+/// \returns the name of a variable that holds \p V in \p InSP, inlined at
+/// \p InlinedAt, at \p At, or an empty name. Walks back from \p At through its
+/// dominators; the first record of each variable is its value at \p At.
 static StringRef findVariableHolding(const Value *V, const Instruction *At,
                                      const DominatorTree &DT,
                                      const DILocation *InlinedAt,
@@ -2607,10 +2647,125 @@ getKnownFacts(const KeptCheck &C, ArrayRef<StackEntry> DFSInStack,
   return Both;
 }
 
+static void popStackTo(ConstraintInfo &Info,
+                       SmallVectorImpl<StackEntry> &DFSInStack, unsigned Size) {
+  SmallVector<ReproducerEntry> NoReproducer;
+  while (DFSInStack.size() > Size) {
+    StackEntry E = DFSInStack.back();
+    removeEntryFromStack(E, Info, /*ReproducerModule=*/nullptr, NoReproducer,
+                         DFSInStack);
+  }
+}
+
+/// \returns true if \p Info implies \p C's condition, as the first queries of
+/// checkCondition, without its debug counter, find.
+static bool isImpliedForRemark(const KeptCheck &C, ConstraintInfo &Info) {
+  auto IsImplied = [&](CmpInst::Predicate P) {
+    ConstraintTy R = Info.getConstraintForSolving(P, C.A, C.B);
+    return !R.empty() && Info.tryWithLinkRows(C.A, C.B, R, [&] {
+      return R.isImpliedBy(Info.getCS(R.IsSigned));
+    }) == std::optional<bool>(true);
+  };
+  return IsImplied(C.Pred) ||
+         (C.Pred.hasSameSign() && ICmpInst::isUnsigned(C.Pred) &&
+          IsImplied(ICmpInst::getSignedPredicate(C.Pred)));
+}
+
+static void addFactForRemark(const ConditionTy &F, ConstraintInfo &Info,
+                             unsigned NumIn, unsigned NumOut,
+                             SmallVectorImpl<StackEntry> &DFSInStack) {
+  Info.addFact(F.Pred, F.Op0, F.Op1, NumIn, NumOut, DFSInStack);
+  if (!ICmpInst::isRelational(F.Pred))
+    return;
+  if (F.Pred.hasSameSign())
+    Info.addFact(ICmpInst::getFlippedSignednessPredicate(F.Pred), F.Op0, F.Op1,
+                 NumIn, NumOut, DFSInStack);
+  else
+    Info.transferToOtherSystem(F.Pred, F.Op0, F.Op1, NumIn, NumOut, DFSInStack);
+}
+
+static constexpr unsigned MaxLaterFactsScanned = 64;
+static constexpr unsigned MaxLaterFactsTried = 8;
+
+/// \returns true if \p Cmp is the condition of a branch that is taken when
+/// `\p Cmp` has the predicate \p Pred.
+static bool branchesOnPredicate(const ICmpInst *Cmp, CmpInst::Predicate Pred) {
+  for (const User *U : Cmp->users()) {
+    const auto *Br = dyn_cast<CondBrInst>(U);
+    if (!Br)
+      continue;
+    std::optional<bool> Passing = getPassingResult(*Br);
+    if (Passing &&
+        (*Passing ? Cmp->getPredicate() : Cmp->getInversePredicate()) == Pred)
+      return true;
+  }
+  return false;
+}
+
+static const Instruction *findLaterCheck(const ConditionTy &F) {
+  if (!F.Op0->hasUseList())
+    return nullptr;
+  for (const User *U : F.Op0->users()) {
+    const auto *Cmp = dyn_cast<ICmpInst>(U);
+    if (Cmp && Cmp->getOperand(0) == F.Op0 && Cmp->getOperand(1) == F.Op1 &&
+        branchesOnPredicate(Cmp, CmpInst::Predicate(F.Pred)))
+      return Cmp;
+  }
+  return nullptr;
+}
+
+static bool isLaterCheckFact(const KeptCheck &C, const FactOrCheck &E,
+                             const DomTreeNode *FailN, ConstraintInfo &Info) {
+  if (!E.isConditionFact() || E.DoesHold.Pred != CmpInst::BAD_ICMP_PREDICATE ||
+      (FailN && E.NumIn >= FailN->getDFSNumIn() &&
+       E.NumIn <= FailN->getDFSNumOut()))
+    return false;
+  const ConditionTy &F = E.Cond;
+  return F.Op0->getType() == C.A->getType() &&
+         !(F.Op0 == C.A && F.Op1 == C.B) && !(F.Op0 == C.B && F.Op1 == C.A) &&
+         mentionsAny(F, Info, C.Vars);
+}
+
+/// Sets \p Reason and \returns true if a fact that a later check establishes
+/// would imply \p C. Only such a fact is tried: the program fails either way,
+/// so testing it first only changes which check fails.
+static bool findLaterFact(const KeptCheck &C, ConstraintInfo &Info,
+                          CheckRemarkState &RS, MissedCheckReason &Reason) {
+  const DomTreeNode *FailN = RS.DT.getNode(C.FailBB);
+  const FactOrCheck *End = RS.WorkList.end();
+  unsigned Tried = 0;
+  const FactOrCheck *E = std::next(&C.Entry);
+  for (unsigned Scanned = 0;
+       E != End && E->NumIn <= C.Entry.NumOut &&
+       Scanned < MaxLaterFactsScanned && Tried < MaxLaterFactsTried;
+       ++E, ++Scanned) {
+    if (!isLaterCheckFact(C, *E, FailN, Info))
+      continue;
+    const ConditionTy &F = E->Cond;
+    const Instruction *LaterAt = findLaterCheck(F);
+    if (!LaterAt)
+      continue;
+    ++Tried;
+    unsigned OldSize = RS.DFSInStack.size();
+    addFactForRemark(F, Info, C.Entry.NumIn, C.Entry.NumOut, RS.DFSInStack);
+    bool Implied = isImpliedForRemark(C, Info);
+    popStackTo(Info, RS.DFSInStack, OldSize);
+    if (Implied) {
+      Reason.Kind = MissedCheckReason::KnownLater;
+      Reason.Later = F;
+      Reason.LaterAt = LaterAt;
+      return true;
+    }
+  }
+  return false;
+}
+
 static MissedCheckReason explainKeptCheck(const KeptCheck &C,
                                           ConstraintInfo &Info,
                                           CheckRemarkState &RS) {
   MissedCheckReason Reason;
+  if (findLaterFact(C, Info, RS, Reason))
+    return Reason;
   return Reason;
 }
 
@@ -2629,6 +2784,101 @@ static void appendFacts(DiagnosticInfoOptimizationBase &R,
     R << " and more";
 }
 
+/// Given \p R, appends why the later check that \p Reason names would cover
+/// the check at \p At.
+static void appendKnownLater(OptimizationRemarkMissed &R,
+                             const MissedCheckReason &Reason,
+                             const Instruction *At,
+                             const CheckRemarkState &RS) {
+  std::string LaterText = getConditionText(Reason.Later.Pred, Reason.Later.Op0,
+                                           Reason.Later.Op1, At, RS.DT);
+  if (LaterText.empty())
+    R << "a later check would cover it";
+  else
+    R << "later check '" << ore::NV("Later", LaterText) << "' would cover it";
+}
+
+/// Given \p R, appends what the source can do about the later check that
+/// \p Reason names: test it first, or, if it is in library code, state its
+/// condition first.
+static void appendKnownLaterLever(OptimizationRemarkMissed &R,
+                                  const MissedCheckReason &Reason,
+                                  const Instruction *At,
+                                  const CheckRemarkState &RS) {
+  std::string LaterText = getConditionText(Reason.Later.Pred, Reason.Later.Op0,
+                                           Reason.Later.Op1, At, RS.DT);
+  if (!getInlinedFrom(Reason.LaterAt) ||
+      (RS.Lang != SourceLang::Rust && RS.Lang != SourceLang::Swift)) {
+    R << "; test " << (LaterText.empty() ? "it" : "'" + LaterText + "'")
+      << " first";
+    return;
+  }
+  // The later check is in library code; the source can state the fact first.
+  if (LaterText.empty())
+    return;
+  R << "; " << (RS.Lang == SourceLang::Swift ? "precondition(" : "assert!(")
+    << LaterText << ") first would remove it";
+}
+
+/// Given \p R, appends where the later check that \p Reason names is, if that
+/// is not where the check at \p At is.
+static void appendLaterLoc(OptimizationRemarkMissed &R,
+                           const MissedCheckReason &Reason,
+                           const Instruction *At) {
+  const DILocation *LaterLoc =
+      getOutermostLoc(Reason.LaterAt->getDebugLoc().get());
+  const DILocation *AtLoc = getOutermostLoc(At->getDebugLoc().get());
+  if (LaterLoc && (!AtLoc || LaterLoc->getLine() != AtLoc->getLine() ||
+                   LaterLoc->getColumn() != AtLoc->getColumn()))
+    R << ore::NV("LaterLoc", DebugLoc(LaterLoc));
+}
+
+/// Given \p R, a CheckNotRemoved remark about the check at \p At, appends why
+/// the check was kept.
+static void appendReason(OptimizationRemarkMissed &R,
+                         const MissedCheckReason &Reason,
+                         ArrayRef<std::string> FactTexts, const Instruction *At,
+                         const CheckRemarkState &RS) {
+  switch (Reason.Kind) {
+  case MissedCheckReason::NotImplied:
+    R << (Reason.Related ? "known " : "only ");
+    appendFacts(R, FactTexts);
+    R << (Reason.Related
+              ? (FactTexts.size() == 1 ? " is not enough" : " are not enough")
+              : (FactTexts.size() == 1 ? " is known" : " are known"));
+    break;
+  case MissedCheckReason::KnownLater:
+    appendKnownLater(R, Reason, At, RS);
+    break;
+  }
+}
+
+/// Given \p R, a CheckNotRemoved remark about the check \p C at \p At,
+/// appends the arguments that are not in its text.
+static void appendCheckExtraArgs(OptimizationRemarkMissed &R,
+                                 const KeptCheck &C, Instruction *Cmp,
+                                 const Instruction *At,
+                                 const MissedCheckReason &Reason,
+                                 ArrayRef<ConditionTy> Facts,
+                                 ArrayRef<std::string> FactTexts) {
+  R << DiagnosticInfoOptimizationBase::setExtraArgs();
+  // The facts the line did not print.
+  size_t Printed =
+      Reason.Kind == MissedCheckReason::NotImplied ? MaxPrintedFacts : 0;
+  for (const std::string &Text :
+       FactTexts.drop_front(std::min(FactTexts.size(), Printed)))
+    R << ore::NV("Known", Text);
+  R << ore::NV("Check", Cmp)
+    << ore::NV("CheckIR", getConditionIR(C.Pred, C.A, C.B));
+  for (const ConditionTy &F : Facts)
+    R << ore::NV("Fact", getConditionIR(F.Pred, F.Op0, F.Op1));
+  if (Reason.LaterAt) {
+    R << ore::NV("LaterCheck", Reason.LaterAt);
+    appendLaterLoc(R, Reason, At);
+  }
+  R << ore::NV("Failure", C.FailBB->getTerminator()->getPrevNode());
+}
+
 static OptimizationRemarkMissed
 buildCheckRemark(const KeptCheck &C, Instruction *Cmp, const Instruction *At,
                  const MissedCheckReason &Reason, ArrayRef<ConditionTy> Facts,
@@ -2639,25 +2889,11 @@ buildCheckRemark(const KeptCheck &C, Instruction *Cmp, const Instruction *At,
   if (!CheckText.empty())
     R << " '" << ore::NV("Condition", CheckText) << "'";
   R << " not removed: ";
-  switch (Reason.Kind) {
-  case MissedCheckReason::NotImplied:
-    R << (Reason.Related ? "known " : "only ");
-    appendFacts(R, FactTexts);
-    R << (Reason.Related
-              ? (FactTexts.size() == 1 ? " is not enough" : " are not enough")
-              : (FactTexts.size() == 1 ? " is known" : " are known"));
-    break;
-  }
+  appendReason(R, Reason, FactTexts, At, RS);
   appendInlinedFrom(R, At);
-  R << DiagnosticInfoOptimizationBase::setExtraArgs();
-  for (const std::string &Text : FactTexts.drop_front(
-           std::min<size_t>(FactTexts.size(), MaxPrintedFacts)))
-    R << ore::NV("Known", Text);
-  R << ore::NV("Check", Cmp)
-    << ore::NV("CheckIR", getConditionIR(C.Pred, C.A, C.B));
-  for (const ConditionTy &F : Facts)
-    R << ore::NV("Fact", getConditionIR(F.Pred, F.Op0, F.Op1));
-  R << ore::NV("Failure", C.FailBB->getTerminator()->getPrevNode());
+  if (Reason.Kind == MissedCheckReason::KnownLater)
+    appendKnownLaterLever(R, Reason, At, RS);
+  appendCheckExtraArgs(R, C, Cmp, At, Reason, Facts, FactTexts);
   return R;
 }
 
