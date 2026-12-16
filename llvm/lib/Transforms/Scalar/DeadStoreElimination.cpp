@@ -1132,6 +1132,11 @@ struct DSEState {
   /// Reports the writes recorded by noteKeptWrite that are still there.
   void emitKeptWrites();
 
+  /// Reports that a write \p Dead is removed, for the statistic \p Name:
+  /// because \p Killer overwrites it, or if \p Killer is null because it is
+  /// not read, or stores what is there.
+  void remarkRemoved(StringRef Name, Instruction *Dead, Instruction *Killer);
+
   /// Reports the write \p WriteI that \p K records, which \p KillerI overwrites
   /// and \p CB, if there is one, stopped a walk for.
   void emitKeptWrite(const KeptWrite &K, Instruction *WriteI,
@@ -2262,6 +2267,7 @@ bool DSEState::eliminateDeadWritesAtEndOfFunction() {
         // See through pointer-to-pointer bitcasts
         LLVM_DEBUG(dbgs() << "   ... MemoryDef is not accessed until the end "
                              "of the function\n");
+        remarkRemoved("FastStores", DefI, nullptr);
         deleteDeadInstruction(DefI);
         ++NumFastStores;
         MadeChange = true;
@@ -2353,6 +2359,7 @@ bool DSEState::eliminateRedundantStoresViaDominatingConditions() {
         if (MSSA.dominates(ClobberingAccess, LoadAccess)) {
           LLVM_DEBUG(dbgs()
                      << "Removing No-Op Store:\n  DEAD: " << *SI << '\n');
+          remarkRemoved("RedundantStores", SI, nullptr);
           deleteDeadInstruction(SI);
           NumRedundantStores++;
           MadeChange = true;
@@ -2643,6 +2650,7 @@ bool DSEState::eliminateRedundantStoresOfExistingValues() {
       continue;
     LLVM_DEBUG(dbgs() << "DSE: Remove No-Op Store:\n  DEAD: " << *DefInst
                       << '\n');
+    remarkRemoved("RedundantStores", DefInst, nullptr);
     deleteDeadInstruction(DefInst);
     NumRedundantStores++;
     MadeChange = true;
@@ -2809,6 +2817,8 @@ DSEState::eliminateDeadDefs(const MemoryLocationWrapper &KillingLocWrapper) {
       LLVM_DEBUG(dbgs() << "DSE: Remove Dead Store:\n  DEAD: "
                         << *DeadLocWrapper.DefInst << "\n  KILLER: "
                         << *KillingLocWrapper.DefInst << '\n');
+      remarkRemoved("FastStores", DeadLocWrapper.DefInst,
+                    KillingLocWrapper.DefInst);
       deleteDeadInstruction(DeadLocWrapper.DefInst, &Deleted);
       ++NumFastStores;
       Changed = true;
@@ -2858,6 +2868,8 @@ DSEState::eliminateDeadDefs(const MemoryLocationWrapper &KillingLocWrapper) {
         LLVM_DEBUG(dbgs() << "DSE: Remove Dead Store:\n  DEAD: "
                           << *DeadLocWrapper.DefInst << "\n  KILLER: "
                           << *KillingLocWrapper.DefInst << '\n');
+        remarkRemoved("FastStores", DeadLocWrapper.DefInst,
+                      KillingLocWrapper.DefInst);
         deleteDeadInstruction(DeadLocWrapper.DefInst, &Deleted);
         ++NumFastStores;
         Changed = true;
@@ -2891,6 +2903,7 @@ bool DSEState::eliminateDeadDefs(const MemoryDefWrapper &KillingDefWrapper) {
                                           KillingLocWrapper.UnderlyingObject)) {
       LLVM_DEBUG(dbgs() << "DSE: Remove No-Op Store:\n  DEAD: "
                         << *KillingLocWrapper.DefInst << '\n');
+      remarkRemoved("RedundantStores", KillingLocWrapper.DefInst, nullptr);
       deleteDeadInstruction(KillingLocWrapper.DefInst);
       NumRedundantStores++;
       MadeChange = true;
@@ -3370,6 +3383,36 @@ void DSEState::emitKeptWrite(const KeptWrite &K, Instruction *WriteI,
     if (CB)
       appendLocation(R, "CallLoc", CB->getDebugLoc());
     appendInlinedLoc(R, WriteI);
+    return R;
+  });
+}
+
+void DSEState::remarkRemoved(StringRef Name, Instruction *Dead,
+                             Instruction *Killer) {
+  std::optional<MemoryLocation> Loc = getLocForWrite(Dead);
+  if (!ORE || !Loc || !hasSourceLine(Dead->getDebugLoc()))
+    return;
+  const Value *UO = getUnderlyingObject(Loc->Ptr);
+  ORE->emit([&] {
+    auto R = makeRemark<OptimizationRemark>(Name, Dead);
+    R << "write";
+    appendObject(R, UO, getObjectName(UO, Dead, DT));
+    R << " removed: ";
+    if (Name == "RedundantStores")
+      R << "stores the value already there";
+    else if (!Killer)
+      R << "never read before the function returns";
+    else if (isMemTerminatorInst(Killer))
+      R << "never read before the object's lifetime ends";
+    else if (isAtReturn(Killer))
+      R << "overwritten before the function returns";
+    else
+      R << "overwritten";
+    appendInlinedFrom(R, Dead);
+    R << ore::setExtraArgs();
+    if (Killer && !isMemTerminatorInst(Killer) && !isAtReturn(Killer))
+      appendLocation(R, "OverwriteLoc", Killer->getDebugLoc());
+    appendInlinedLoc(R, Dead);
     return R;
   });
 }
