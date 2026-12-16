@@ -32,13 +32,19 @@
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/LazyCallGraph.h"
 #include "llvm/Analysis/MemoryLocation.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/BinaryFormat/Dwarf.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/ConstantRangeList.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/InstrTypes.h"
@@ -2238,6 +2244,210 @@ static void addWillReturn(const SCCNodeSet &SCCNodes,
   }
 }
 
+namespace {
+
+/// Gets the remark emitter of a function, or null if no remark is wanted.
+using OREGetterT = function_ref<OptimizationRemarkEmitter *(Function &)>;
+
+/// Gets the target library information of a function.
+using TLIGetterT = function_ref<const TargetLibraryInfo &(Function &)>;
+
+/// The language that a function's compile unit says it is written in.
+enum class SourceLang { C, CPlusPlus, Other };
+
+} // end anonymous namespace
+
+/// \returns the language of \p F, or SourceLang::Other if it has no debug info
+/// or is not written in C or C++.
+static SourceLang getSourceLang(const Function &F) {
+  const DISubprogram *SP = F.getSubprogram();
+  if (!SP || !SP->getUnit())
+    return SourceLang::Other;
+  DISourceLanguageName Lang = SP->getUnit()->getSourceLanguage();
+  if (Lang.hasVersionedName()) {
+    switch (Lang.getName()) {
+    case dwarf::DW_LNAME_C:
+      return SourceLang::C;
+    case dwarf::DW_LNAME_C_plus_plus:
+      return SourceLang::CPlusPlus;
+    default:
+      return SourceLang::Other;
+    }
+  }
+  auto Name = static_cast<dwarf::SourceLanguage>(Lang.getUnversionedName());
+  if (dwarf::isCPlusPlus(Name))
+    return SourceLang::CPlusPlus;
+  return dwarf::isC(Name) ? SourceLang::C : SourceLang::Other;
+}
+
+/// \returns the name of \p F as written in the source, demangled if it is
+/// mangled.
+static std::string getSourceName(const Function &F) {
+  StringRef Name = GlobalValue::dropLLVMManglingEscape(F.getName());
+  std::string Demangled = demangle(Name);
+  if (Demangled == Name)
+    if (const DISubprogram *SP = F.getSubprogram())
+      return SP->getName().str();
+  return Demangled;
+}
+
+/// \returns the name of the function that the outermost call site in \p I's
+/// function inlined, if \p I comes from inlined code, or an empty string.
+static StringRef getInlinedFromName(const Instruction &I) {
+  const DILocation *Loc = I.getDebugLoc().get();
+  if (!Loc || !Loc->getInlinedAt())
+    return StringRef();
+  const DILocation *Inlined = Loc;
+  const DILocation *CallSite = Loc->getInlinedAt();
+  while (const DILocation *Outer = CallSite->getInlinedAt()) {
+    Inlined = CallSite;
+    CallSite = Outer;
+  }
+  return Inlined->getScope()->getSubprogram()->getName();
+}
+
+/// \returns true if some call or invoke in the module calls \p F directly,
+/// and, if \p OnlyInvokes is set, if some invoke does.
+static bool hasDirectCaller(const Function &F, bool OnlyInvokes) {
+  return any_of(F.users(), [&](const User *U) {
+    const auto *CB = dyn_cast<CallBase>(U);
+    return CB && CB->getCalledOperand() == &F &&
+           (!OnlyInvokes || isa<InvokeInst>(CB));
+  });
+}
+
+/// \returns the only call or invoke in \p F that may throw, or null if there
+/// is no such call, or if \p F can throw for another reason.
+static const CallBase *getOnlyThrowingCall(const Function &F,
+                                           const SCCNodeSet &SCCNodes) {
+  const CallBase *Only = nullptr;
+  bool OtherReason = false;
+  for (const Instruction &I : instructions(F)) {
+    if (!InstrBreaksNonThrowing(I, SCCNodes))
+      continue;
+    const auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB) {
+      OtherReason = true;
+      continue;
+    }
+    if (Only)
+      return nullptr;
+    Only = CB;
+  }
+  // Cleanup code that rethrows follows an invoke; after a call, it is another
+  // reason for the function to throw.
+  if (Only && OtherReason && !isa<InvokeInst>(Only))
+    return nullptr;
+  return Only;
+}
+
+/// \returns true if \p Callee is a library function that a programmer cannot
+/// mark: one the target library knows, or one declared in a system or standard
+/// library header, or, without debug info for the declaration, one in `std`.
+static bool isLibraryFunction(const Function &Callee,
+                              const TargetLibraryInfo &TLI) {
+  if (TLI.getLibFunc(Callee) != NotLibFunc)
+    return true;
+  const DISubprogram *SP = Callee.getSubprogram();
+  if (!SP || !SP->getFile())
+    return StringRef(getSourceName(Callee)).starts_with("std::");
+  std::string Path =
+      (SP->getFile()->getDirectory() + "/" + SP->getFile()->getFilename())
+          .str();
+  static const StringRef SystemDirs[] = {"/usr/include/", "/usr/lib/",
+                                         "/c++/v1/", "/include/c++/", ".sdk/"};
+  return any_of(SystemDirs,
+                [&](StringRef Dir) { return StringRef(Path).contains(Dir); });
+}
+
+/// \returns how \p CB allocates or frees memory, as its call site or callee
+/// says.
+static AllocFnKind getAllocKind(const CallBase &CB) {
+  if (!CB.hasFnAttr(Attribute::AllocKind))
+    return AllocFnKind::Unknown;
+  return CB.getFnAttr(Attribute::AllocKind).getAllocKind();
+}
+
+/// \returns \p Name without its template arguments, parameter list and return
+/// type, which for C++ and Rust can fill several lines: "void
+/// sort<T>(T*, int)" is "sort".
+static std::string shortName(StringRef Name) {
+  std::string Text;
+  unsigned Depth = 0;
+  for (size_t I = 0; I != Name.size(); ++I) {
+    char C = Name[I];
+    // An operator's name holds a `<`, as in `operator<` and `operator<<`.
+    if (C == '<' && !StringRef(Text).ends_with("operator") &&
+        !StringRef(Text).ends_with("operator<"))
+      ++Depth;
+    else if (C == '>' && Depth)
+      --Depth;
+    else if (C == '(' && !Depth && !StringRef(Text).ends_with("operator"))
+      break;
+    else if (!Depth)
+      Text += C;
+  }
+  // Drop a return type.
+  size_t Space = Text.rfind(' ');
+  if (Space != std::string::npos && !StringRef(Text).starts_with("operator"))
+    Text.erase(0, Space + 1);
+  return Text.empty() ? Name.str() : Text;
+}
+
+/// Given \p F, and \p CB, the only call that stops \p F from being marked as
+/// not throwing, emits a missed remark that says so, if a programmer can
+/// declare the callee `noexcept`. A callee that has a definition the compiler
+/// can rely on, allocates, is a library function, or that the call never
+/// returns from, gets none.
+static void remarkCallMayThrow(OptimizationRemarkEmitter &ORE,
+                               const Function &F, const CallBase *CB,
+                               const TargetLibraryInfo &TLI) {
+  if (!CB)
+    return;
+  const Function *Callee = CB->getCalledFunction();
+  if (!Callee || Callee->isIntrinsic() || CB->doesNotReturn() ||
+      isa_and_nonnull<UnreachableInst>(CB->getNextNode()) ||
+      Callee->hasExactDefinition() ||
+      (getAllocKind(*CB) & AllocFnKind::Alloc) != AllocFnKind::Unknown ||
+      isLibraryFunction(*Callee, TLI))
+    return;
+  ORE.emit([&] {
+    OptimizationRemarkMissed R(DEBUG_TYPE, "NoUnwindNotInferred", &F);
+    std::string CalleeName = shortName(getSourceName(*Callee));
+    ore::NV CalleeArg("Callee", CalleeName);
+    CalleeArg.Loc = DiagnosticLocation(CB->getDebugLoc());
+    R << "'" << ore::NV("Function", shortName(getSourceName(F)))
+      << "' not marked nounwind: '" << CalleeArg
+      << "' may throw; mark it noexcept";
+    R << ore::setExtraArgs();
+    StringRef Inlined = getInlinedFromName(*CB);
+    if (!Inlined.empty())
+      R << ore::NV("Inlined", Inlined);
+    return R;
+  });
+}
+
+/// Given \p SCCNodes, an SCC that has been through every inference, emits a
+/// missed remark for each attribute that its only function lacks because of
+/// one thing a programmer can change.
+static void remarkMissedAttrs(const IPOOptions &Opts,
+                              const SCCNodeSet &SCCNodes, OREGetterT OREGetter,
+                              TLIGetterT TLIGetter) {
+  if (SCCNodes.size() != 1)
+    return;
+  Function &F = *SCCNodes.front();
+  OptimizationRemarkEmitter *ORE = OREGetter(F);
+  if (!ORE || !F.hasExactDefinition())
+    return;
+  if (const DISubprogram *SP = F.getSubprogram())
+    if (SP->isArtificial())
+      return;
+  if (Opts.nounwind_inference && !F.doesNotThrow() &&
+      getSourceLang(F) == SourceLang::CPlusPlus &&
+      hasDirectCaller(F, /*OnlyInvokes=*/true))
+    remarkCallMayThrow(*ORE, F, getOnlyThrowingCall(F, SCCNodes), TLIGetter(F));
+}
+
 static SCCNodesResult createSCCNodeSet(ArrayRef<Function *> Functions) {
   SCCNodesResult Res;
   for (Function *F : Functions) {
@@ -2255,7 +2465,8 @@ static SCCNodesResult createSCCNodeSet(ArrayRef<Function *> Functions) {
 template <typename AARGetterT>
 static SmallPtrSet<Function *, 8>
 deriveAttrsInPostOrder(ArrayRef<Function *> Functions, AARGetterT &&AARGetter,
-                       bool ArgAttrsOnly) {
+                       OREGetterT OREGetter, TLIGetterT TLIGetter,
+                       bool ReportMissed, bool ArgAttrsOnly) {
   SCCNodesResult Nodes = createSCCNodeSet(Functions);
 
   // Bail if the SCC only contains optnone functions.
@@ -2294,6 +2505,8 @@ deriveAttrsInPostOrder(ArrayRef<Function *> Functions, AARGetterT &&AARGetter,
       if (inferAttributesFromOthers(*F))
         Changed.insert(F);
 
+  if (ReportMissed)
+    remarkMissedAttrs(Opts, Nodes.SCCNodes, OREGetter, TLIGetter);
   return Changed;
 }
 
@@ -2340,13 +2553,26 @@ PreservedAnalyses PostOrderFunctionAttrsPass::run(LazyCallGraph::SCC &C,
     return FAM.getResult<AAManager>(F);
   };
 
+  auto OREGetter = [&](Function &F) -> OptimizationRemarkEmitter * {
+    if (!OptimizationRemarkEmitter::allowExtraAnalysis(F, DEBUG_TYPE))
+      return nullptr;
+    return &FAM.getResult<OptimizationRemarkEmitterAnalysis>(F);
+  };
+
+  auto TLIGetter = [&](Function &F) -> const TargetLibraryInfo & {
+    return FAM.getResult<TargetLibraryAnalysis>(F);
+  };
+
   SmallVector<Function *, 8> Functions;
   for (LazyCallGraph::Node &N : C) {
     Functions.push_back(&N.getFunction());
   }
 
+  // The run before simplification leaves what a missed remark reports to the
+  // run after it.
   auto ChangedFunctions =
-      deriveAttrsInPostOrder(Functions, AARGetter, ArgAttrsOnly);
+      deriveAttrsInPostOrder(Functions, AARGetter, OREGetter, TLIGetter,
+                             !SkipNonRecursive, ArgAttrsOnly);
   if (ChangedFunctions.empty())
     return PreservedAnalyses::all();
 
