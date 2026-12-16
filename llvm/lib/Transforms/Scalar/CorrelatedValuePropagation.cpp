@@ -102,6 +102,14 @@ STATISTIC(NumNNeg, "Number of zext/uitofp non-negative deductions");
 namespace {
 struct NoWrapFlags;
 
+/// An operand of a compare, the values it has, and the values it needs for
+/// the compare to have one result whatever the other operand is.
+struct DecidingOperand {
+  Value *V;
+  ConstantRange Known;
+  ConstantRange Needed;
+};
+
 class CVPImpl {
   Function &F;
   LazyValueInfo *LVI;
@@ -154,6 +162,9 @@ private:
   Constant *getConstantAt(Value *V, Instruction *At, const Use *U = nullptr);
   bool simplifyCommonValuePhi(PHINode *P);
   bool constantFoldCmp(CmpInst *Cmp);
+  bool remarkCheckKept(CmpInst *Cmp);
+  std::optional<DecidingOperand> findCheckLever(ICmpInst *ICmp,
+                                                CmpInst::Predicate Pred);
   bool willNotOverflow(BinaryOpIntrinsic *BO);
   Value *getValueOnEdge(const Use &IncomingUse, BasicBlock *From,
                         BasicBlock *To, Instruction *CtxI);
@@ -611,7 +622,7 @@ bool CVPImpl::constantFoldCmp(CmpInst *Cmp) {
   Constant *Res = LVI->getPredicateAt(Cmp->getPredicate(), Op0, Op1, Cmp,
                                       /*UseBlockValue=*/true);
   if (!Res)
-    return false;
+    return remarkCheckKept(Cmp);
 
   bool Changed = Cmp->replaceUsesWithIf(
       Res, [](Use &U) { return !isa<AssumeInst>(U.getUser()); });
@@ -624,6 +635,211 @@ bool CVPImpl::constantFoldCmp(CmpInst *Cmp) {
     ++NumCmps;
 
   return Changed;
+}
+
+/// \returns the call that \p BB ends in and that does not return: a call before
+/// unreachable, or an invoke whose normal destination is unreachable. \returns
+/// null if there is none.
+static const CallBase *getNoReturnCall(const BasicBlock *BB) {
+  const Instruction *Term = BB->getTerminator();
+  if (const auto *II = dyn_cast<InvokeInst>(Term))
+    return isa<UnreachableInst>(II->getNormalDest()->getTerminator()) ? II
+                                                                      : nullptr;
+  if (!isa<UnreachableInst>(Term))
+    return nullptr;
+  return dyn_cast_or_null<CallBase>(Term->getPrevNode());
+}
+
+/// \returns true if \p BB ends in a call that does not return to a cold
+/// function that the module declares but does not define.
+static bool endsInRuntimeFailureCall(const BasicBlock *BB) {
+  // A cold function from outside the module is a runtime's failure handler,
+  // such as a panic, a trap or a failed assertion. A call site marked cold, or
+  // a cold function the module defines, may be the program's own error path,
+  // such as a usage message or an exit with an error status.
+  const CallBase *Call = getNoReturnCall(BB);
+  const Function *Callee = Call ? Call->getCalledFunction() : nullptr;
+  return Callee && Callee->isDeclaration() &&
+         Callee->hasFnAttribute(Attribute::Cold);
+}
+
+/// \returns a conditional branch on \p Cmp with exactly one successor that
+/// calls a runtime's failure handler, as endsInRuntimeFailureCall says, or
+/// null.
+static const CondBrInst *findCheckBranch(const CmpInst *Cmp) {
+  for (const User *U : Cmp->users()) {
+    const auto *BI = dyn_cast<CondBrInst>(U);
+    if (BI && endsInRuntimeFailureCall(BI->getSuccessor(0)) !=
+                  endsInRuntimeFailureCall(BI->getSuccessor(1)))
+      return BI;
+  }
+  return nullptr;
+}
+
+/// \returns the result \p Cmp must have for a conditional branch on it to avoid
+/// a runtime's failure handler, or none if no branch on \p Cmp has exactly one
+/// successor that calls one, as endsInRuntimeFailureCall says.
+static std::optional<bool> getResultAvoidingNoReturn(const CmpInst *Cmp) {
+  const CondBrInst *BI = findCheckBranch(Cmp);
+  if (!BI)
+    return std::nullopt;
+  return endsInRuntimeFailureCall(BI->getSuccessor(1));
+}
+
+/// \returns how the code that \p PassBB dominates, as \p DT says, uses \p V:
+/// "divisor" of a division or remainder, "index" of an address, or an
+/// empty string.
+static StringRef getUseRole(const Value *V, const BasicBlock *PassBB,
+                            const DominatorTree &DT) {
+  if (!V->hasUseList())
+    return StringRef();
+  for (const User *U : V->users()) {
+    const auto *I = dyn_cast<Instruction>(U);
+    if (!I || !DT.dominates(PassBB, I->getParent()))
+      continue;
+    if (I->isIntDivRem() && I->getOperand(1) == V)
+      return "divisor";
+    if (isa<GetElementPtrInst>(I) && I->getOperand(0) != V)
+      return "index";
+  }
+  return StringRef();
+}
+
+/// Given \p V, an operand of \p ICmp, a branch on which guards a runtime's
+/// failure handler, \returns what \p V is to the code the check protects:
+/// "divisor" or "index" as getUseRole says, "length" if the other
+/// operand is the index, or "value".
+static StringRef getCheckedRole(const Value *V, const ICmpInst *ICmp,
+                                const DominatorTree &DT) {
+  const CondBrInst *BI = findCheckBranch(ICmp);
+  const BasicBlock *PassBB =
+      BI->getSuccessor(endsInRuntimeFailureCall(BI->getSuccessor(0)) ? 1 : 0);
+  const Value *Other =
+      ICmp->getOperand(0) == V ? ICmp->getOperand(1) : ICmp->getOperand(0);
+  StringRef Role = getUseRole(V, PassBB, DT);
+  if (!Role.empty())
+    return Role;
+  if (getUseRole(Other, PassBB, DT) == "index")
+    return "length";
+  return "value";
+}
+
+/// \returns true if narrowing \p Known, the values an operand of a compare has,
+/// to \p Needed, those that decide the compare, is a plausible fix: \p Known
+/// holds at most half the values of its type, and more of them are in \p Needed
+/// than are not.
+static bool isNarrowingLever(const ConstantRange &Known,
+                             const ConstantRange &Needed) {
+  if (Known.isFullSet())
+    return false;
+  // Neither range is the full set, so Upper - Lower counts its values.
+  APInt Size = Known.getUpper() - Known.getLower();
+  unsigned Width = Known.getBitWidth();
+  if (Size.ugt(APInt::getOneBitSet(Width, Width - 1)))
+    return false;
+  // This may count more failing values than there are, which only makes the
+  // remark rarer.
+  ConstantRange Fails = Known.intersectWith(Needed.inverse());
+  APInt Failing = Fails.getUpper() - Fails.getLower();
+  return Failing.ule(Size) && Failing.ult(Size - Failing);
+}
+
+/// Given a compare `\p LHS \p Pred \p RHS` whose operands are in \p LCR and
+/// \p RCR, \returns the operand whose values alone would make the compare true
+/// for every value of the other, if isNarrowingLever holds for it: \p LHS if
+/// so, else \p RHS if it is not a constant and so, or none.
+static std::optional<DecidingOperand>
+findDecidingOperand(CmpInst::Predicate Pred, Value *LHS,
+                    const ConstantRange &LCR, Value *RHS,
+                    const ConstantRange &RCR) {
+  ConstantRange Needed = ConstantRange::makeSatisfyingICmpRegion(Pred, RCR);
+  if (isNarrowingLever(LCR, Needed))
+    return DecidingOperand{LHS, LCR, Needed};
+  Needed = ConstantRange::makeSatisfyingICmpRegion(
+      CmpInst::getSwappedPredicate(Pred), LCR);
+  if (isa<Constant>(RHS) || !isNarrowingLever(RCR, Needed))
+    return std::nullopt;
+  return DecidingOperand{RHS, RCR, Needed};
+}
+
+/// Given \p ORE and \p ICmp, a branch on which guards a runtime's failure
+/// handler, emits a missed remark with the values its operand \p Op has, and
+/// those it needs for the branch to avoid that call. \p DT names the operand,
+/// as getVariableName does, and its role, as getCheckedRole does.
+///
+/// \returns false, so a transform that gives up can return this call.
+static bool remarkCheckNotRemoved(OptimizationRemarkEmitter *ORE,
+                                  ICmpInst *ICmp, const DecidingOperand &Op,
+                                  const DominatorTree &DT) {
+  return missedTransform(ORE, [&] {
+    bool Signed = !ICmp->isUnsigned();
+    auto R = makeRemark<OptimizationRemarkMissed>("CheckNotRemoved", ICmp);
+    R << "run-time check not removed: ";
+    appendOperand(R, ICmp, DT, getCheckedRole(Op.V, ICmp, DT), "Value", Op.V);
+    R << " ";
+    appendValues(R, Op.Known, Signed, "Known");
+    appendInlinedFrom(R, ICmp);
+    R << "; passes if it ";
+    appendValues(R, Op.Needed, Signed, "Needed");
+    R << ore::setExtraArgs();
+    appendInlinedLoc(R, ICmp);
+    return R;
+  });
+}
+
+/// Given \p Cmp, which LazyValueInfo could not decide, emits a missed remark if
+/// a branch on \p Cmp guards a runtime's failure handler and the values of one
+/// operand alone would make the check always pass: the values that operand
+/// has, and those it would need.
+///
+/// It stays silent when the operand may hold more than half the values of its
+/// type, as the remark would mostly restate the check, and when at least half
+/// of its values fail the check, which then does its job.
+///
+/// \returns false, so a transform that gives up can return this call.
+bool CVPImpl::remarkCheckKept(CmpInst *Cmp) {
+  auto *ICmp = dyn_cast<ICmpInst>(Cmp);
+  if (!ORE || !ICmp || !ICmp->getOperand(0)->getType()->isIntegerTy())
+    return false;
+  std::optional<bool> PassingResult = getResultAvoidingNoReturn(ICmp);
+  if (!PassingResult)
+    return false;
+  CmpInst::Predicate Pred =
+      *PassingResult ? ICmp->getPredicate() : ICmp->getInversePredicate();
+  std::optional<DecidingOperand> Op = findCheckLever(ICmp, Pred);
+  if (!Op)
+    return false;
+  return remarkCheckNotRemoved(ORE, ICmp, *Op, *DT);
+}
+
+/// Given \p ICmp, which LazyValueInfo could not decide, \returns the operand
+/// whose values alone would make `\p ICmp` with predicate \p Pred true, if
+/// isNarrowingLever holds for it, or none.
+///
+/// It reads only ranges that LazyValueInfo computed to try to decide \p ICmp.
+std::optional<DecidingOperand>
+CVPImpl::findCheckLever(ICmpInst *ICmp, CmpInst::Predicate Pred) {
+  Value *LHS = ICmp->getOperand(0);
+  Value *RHS = ICmp->getOperand(1);
+  // LazyValueInfo::getPredicateAt moves a constant to the right.
+  if (isa<Constant>(LHS)) {
+    std::swap(LHS, RHS);
+    Pred = CmpInst::getSwappedPredicate(Pred);
+  }
+  ConstantRange LCR = LVI->getConstantRange(LHS, ICmp, /*UndefAllowed=*/true);
+  // With nothing known about LHS, LazyValueInfo did not ask about RHS. A new
+  // query can fill its cache differently and change the code.
+  if (LCR.isFullSet() && !isa<Constant>(RHS))
+    return std::nullopt;
+  ConstantRange RCR =
+      isa<Constant>(RHS)
+          ? cast<Constant>(RHS)->toConstantRange()
+          : LVI->getConstantRange(RHS, ICmp, /*UndefAllowed=*/true);
+  std::optional<DecidingOperand> Op =
+      findDecidingOperand(Pred, LHS, LCR, RHS, RCR);
+  if (Op && Op->Needed.contains(Op->Known))
+    return std::nullopt;
+  return Op;
 }
 
 bool CVPImpl::processCmp(CmpInst *Cmp) {
