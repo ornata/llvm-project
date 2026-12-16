@@ -163,6 +163,7 @@ private:
   bool simplifyCommonValuePhi(PHINode *P);
   bool constantFoldCmp(CmpInst *Cmp);
   bool remarkCheckKept(CmpInst *Cmp);
+  void remarkCheckFolded(CmpInst *Cmp, Constant *Res);
   std::optional<DecidingOperand> findCheckLever(ICmpInst *ICmp,
                                                 CmpInst::Predicate Pred);
   bool willNotOverflow(BinaryOpIntrinsic *BO);
@@ -173,6 +174,14 @@ private:
 };
 } // end anonymous namespace
 
+/// Given \p ORE and \p Build, a callable returning a remark, emits that remark
+/// if \p ORE is set and the remark is enabled.
+template <typename RemarkBuilder>
+static void emitRemark(OptimizationRemarkEmitter *ORE, RemarkBuilder Build) {
+  if (ORE)
+    ORE->emit(Build);
+}
+
 /// Given \p ORE and \p Build, a callable returning an OptimizationRemarkMissed,
 /// emits that remark if \p ORE is set and the remark is enabled.
 ///
@@ -180,8 +189,7 @@ private:
 template <typename RemarkBuilder>
 static bool missedTransform(OptimizationRemarkEmitter *ORE,
                             RemarkBuilder Build) {
-  if (ORE)
-    ORE->emit(Build);
+  emitRemark(ORE, Build);
   return false;
 }
 
@@ -623,6 +631,7 @@ bool CVPImpl::constantFoldCmp(CmpInst *Cmp) {
                                       /*UseBlockValue=*/true);
   if (!Res)
     return remarkCheckKept(Cmp);
+  remarkCheckFolded(Cmp, Res);
 
   bool Changed = Cmp->replaceUsesWithIf(
       Res, [](Use &U) { return !isa<AssumeInst>(U.getUser()); });
@@ -840,6 +849,28 @@ CVPImpl::findCheckLever(ICmpInst *ICmp, CmpInst::Predicate Pred) {
   if (Op && Op->Needed.contains(Op->Known))
     return std::nullopt;
   return Op;
+}
+
+/// Given \p Cmp, which LazyValueInfo decided is always \p Res, emits a passed
+/// remark if a branch on \p Cmp guards a runtime's failure handler, saying
+/// whether the check always passes or always fails.
+void CVPImpl::remarkCheckFolded(CmpInst *Cmp, Constant *Res) {
+  auto *Result = dyn_cast<ConstantInt>(Res);
+  if (!ORE || !Result)
+    return;
+  std::optional<bool> PassingResult = getResultAvoidingNoReturn(Cmp);
+  if (!PassingResult)
+    return;
+  bool Passes = Result->isOne() == *PassingResult;
+  ORE->emit([&] {
+    auto R = makeRemark<OptimizationRemark>("Cmps", Cmp);
+    R << (Passes ? "run-time check removed: it always passes"
+                 : "run-time check folded: it always fails");
+    appendInlinedFrom(R, Cmp);
+    R << ore::setExtraArgs();
+    appendInlinedLoc(R, Cmp);
+    return R;
+  });
 }
 
 bool CVPImpl::processCmp(CmpInst *Cmp) {
@@ -1424,8 +1455,11 @@ static bool expandUDivOrURem(BinaryOperator *Instr, const ConstantRange &XCR,
 
 /// Try to shrink a udiv/urem's width down to the smallest power of two that's
 /// sufficient to contain its operands.
+///
+/// If it does, a passed remark goes to \p ORE, if set.
 static bool narrowUDivOrURem(BinaryOperator *Instr, const ConstantRange &XCR,
-                             const ConstantRange &YCR) {
+                             const ConstantRange &YCR,
+                             OptimizationRemarkEmitter *ORE) {
   assert(Instr->getOpcode() == Instruction::UDiv ||
          Instr->getOpcode() == Instruction::URem);
 
@@ -1444,6 +1478,18 @@ static bool narrowUDivOrURem(BinaryOperator *Instr, const ConstantRange &XCR,
     return false;
 
   ++NumUDivURemsNarrowed;
+  emitRemark(ORE, [&] {
+    auto R = makeRemark<OptimizationRemark>("UDivURemsNarrowed", Instr);
+    StringRef Kind =
+        Instr->getOpcode() == Instruction::UDiv ? "division" : "remainder";
+    R << ore::NV("Width", Instr->getType()->getScalarSizeInBits()) << "-bit "
+      << Kind << " narrowed to " << ore::NV("NarrowWidth", NewWidth)
+      << " bits: both operands fit";
+    appendInlinedFrom(R, Instr);
+    R << ore::setExtraArgs();
+    appendInlinedLoc(R, Instr);
+    return R;
+  });
   IRBuilder<> B{Instr};
   auto *TruncTy = Instr->getType()->getWithNewBitWidth(NewWidth);
   auto *LHS = B.CreateTruncOrBitCast(Instr->getOperand(0), TruncTy,
@@ -1562,7 +1608,7 @@ bool CVPImpl::processUDivOrURem(BinaryOperator *Instr) {
   if (expandUDivOrURem(Instr, XCR, YCR))
     return true;
 
-  return narrowUDivOrURem(Instr, XCR, YCR) ||
+  return narrowUDivOrURem(Instr, XCR, YCR, ORE) ||
          remarkNotNarrowed(ORE, Instr, XCR, YCR, *DT);
 }
 
@@ -1588,6 +1634,14 @@ bool CVPImpl::processSRem(BinaryOperator *SDI, const ConstantRange &LCR,
 
   // We know domains of both of the operands!
   ++NumSRems;
+  emitRemark(ORE, [&] {
+    auto R = makeRemark<OptimizationRemark>("SRems", SDI);
+    R << "signed remainder made unsigned: operand signs are known";
+    appendInlinedFrom(R, SDI);
+    R << ore::setExtraArgs();
+    appendInlinedLoc(R, SDI);
+    return R;
+  });
 
   // We need operands to be non-negative, so negate each one that isn't.
   for (Operand &Op : Ops) {
@@ -1651,6 +1705,14 @@ bool CVPImpl::processSDiv(BinaryOperator *SDI, const ConstantRange &LCR,
 
   // We know domains of both of the operands!
   ++NumSDivs;
+  emitRemark(ORE, [&] {
+    auto R = makeRemark<OptimizationRemark>("SDivs", SDI);
+    R << "signed division made unsigned: operand signs are known";
+    appendInlinedFrom(R, SDI);
+    R << ore::setExtraArgs();
+    appendInlinedLoc(R, SDI);
+    return R;
+  });
 
   // We need operands to be non-negative, so negate each one that isn't.
   for (Operand &Op : Ops) {
