@@ -706,19 +706,19 @@ struct SourceVariable {
 };
 } // end anonymous namespace
 
-/// \returns a missed remark named \p Name about \p I. If \p I comes from
-/// inlined code, the remark is reported at the outermost call site in \p I's
-/// function.
-static OptimizationRemarkMissed makeMissedRemark(StringRef Name,
-                                                 const Instruction *I) {
+/// \returns a remark of type \p RemarkT named \p Name about \p I. If \p I comes
+/// from inlined code, the remark is reported at the outermost call site in
+/// \p I's function.
+template <typename RemarkT>
+static RemarkT makeRemark(StringRef Name, const Instruction *I) {
   const DILocation *Loc = I->getDebugLoc().get();
   if (!Loc || !Loc->getInlinedAt())
-    return OptimizationRemarkMissed(DEBUG_TYPE, Name, I);
+    return RemarkT(DEBUG_TYPE, Name, I);
   const DILocation *CallSite = Loc->getInlinedAt();
   while (const DILocation *Outer = CallSite->getInlinedAt())
     CallSite = Outer;
-  return OptimizationRemarkMissed(
-      DEBUG_TYPE, Name, DiagnosticLocation(DebugLoc(CallSite)), I->getParent());
+  return RemarkT(DEBUG_TYPE, Name, DiagnosticLocation(DebugLoc(CallSite)),
+                 I->getParent());
 }
 
 /// \returns \p Name without the template arguments that a C++ or Rust
@@ -730,9 +730,9 @@ static StringRef dropTemplateArgs(StringRef Name) {
   return Name.take_front(Pos);
 }
 
-/// Given \p R, a remark about \p I made by makeMissedRemark, ends its line
-/// with the name of the function that the outermost call site inlined, if \p I
-/// comes from inlined code.
+/// Given \p R, a remark about \p I made by makeRemark, ends its line with the
+/// name of the function that the outermost call site inlined, if \p I comes
+/// from inlined code.
 static void appendInlinedFrom(DiagnosticInfoOptimizationBase &R,
                               const Instruction *I) {
   const DILocation *Loc = I->getDebugLoc().get();
@@ -818,9 +818,10 @@ findSourceVariable(const Value *V, const Instruction *At,
 /// Given \p R, a remark about \p At, appends \p Before and then 'name' under
 /// \p Key if debug info names the variable that holds \p V, or lives at it, at
 /// \p At, and \p Other otherwise.
-static void appendVariable(OptimizationRemarkMissed &R, const Instruction *At,
-                           const DominatorTree &DT, StringRef Key,
-                           const Value *V, StringRef Before, StringRef Other) {
+static void appendVariable(DiagnosticInfoOptimizationBase &R,
+                           const Instruction *At, const DominatorTree &DT,
+                           StringRef Key, const Value *V, StringRef Before,
+                           StringRef Other) {
   std::optional<SourceVariable> Var = findSourceVariable(V, At, DT);
   if (!Var || Var->Name.empty()) {
     R << Other;
@@ -979,6 +980,7 @@ bool MemCpyOptPass::processStoreOfLoad(StoreInst *SI, LoadInst *LI,
                     GetCall};
   CallSlotResult CallSlot = performCallSlotOptzn(*Slot, BAA);
   if (CallSlot == CallSlotResult::Applicable) {
+    passedCallSlot(*Slot);
     eraseInstruction(SI);
     eraseInstruction(LI);
     ++NumMemCpyInstr;
@@ -1683,7 +1685,7 @@ static void emitResultCopyKept(OptimizationRemarkEmitter &ORE,
     return;
   StringRef CalleeName = getCalleeName(C);
   ORE.emit([&] {
-    OptimizationRemarkMissed R = makeMissedRemark("ResultCopyKept", Store);
+    auto R = makeRemark<OptimizationRemarkMissed>("ResultCopyKept", Store);
     auto AppendCallee = [&] {
       if (CalleeName.empty())
         R << "the call";
@@ -1714,7 +1716,7 @@ static void emitResultCopyKept(OptimizationRemarkEmitter &ORE,
 bool MemCpyOptPass::remarkCallSlotKept(const std::optional<CallSlotQuery> &Slot,
                                        BatchAAResults &BAA,
                                        CallSlotResult Result) {
-  if (!ORE || !Slot || !isCallSlotLever(Result))
+  if (!ReportMissed || !Slot || !isCallSlotLever(Result))
     return false;
   // Each check that a fact can change passes in turn, and the first that
   // still fails after that is not one a fact can change.
@@ -1761,6 +1763,57 @@ bool MemCpyOptPass::remarkCallSlotKept(const std::optional<CallSlotQuery> &Slot,
   emitResultCopyKept(*ORE, *DT, Replay.Store, Replay.Dest,
                      Replay.Size.getFixedValue(), *C, Advice);
   return false;
+}
+
+/// Given \p Slot, a copy that performCallSlotOptzn removed, emits a passed
+/// remark that the call now writes the destination.
+void MemCpyOptPass::passedCallSlot(const CallSlotQuery &Slot) {
+  if (!ORE || isCompilerGenerated(Slot.Store))
+    return;
+  CallInst *C = Slot.GetC();
+  StringRef CalleeName = getCalleeName(*C);
+  ORE->emit([&] {
+    auto R = makeRemark<OptimizationRemark>("CallSlot", Slot.Store);
+    R << "copy of ";
+    if (CalleeName.empty())
+      R << "the call";
+    else
+      R << "'" << ore::NV("Callee", CalleeName) << "'";
+    R << " result";
+    appendVariable(R, Slot.Store, *DT, "Dest", Slot.Dest, " into ", "");
+    R << " removed (Bytes=" << ore::NV("Bytes", Slot.Size.getFixedValue())
+      << ")";
+    appendInlinedFrom(R, Slot.Store);
+    R << ore::setExtraArgs();
+    appendInlinedLoc(R, Slot.Store);
+    return R;
+  });
+}
+
+/// Given \p CB, a call whose argument \p ArgNo now reads the source of the
+/// copy \p MDep, emits a passed remark that the copy is no longer needed.
+void MemCpyOptPass::passedImmutArgument(CallBase &CB, unsigned ArgNo,
+                                        MemCpyInst *MDep) {
+  if (!ORE || isCompilerGenerated(&CB))
+    return;
+  StringRef CalleeName = getCalleeName(CB);
+  ORE->emit([&] {
+    auto R = makeRemark<OptimizationRemark>("MemCpyInstr", &CB);
+    R << "copy";
+    appendVariable(R, &CB, *DT, "Source", MDep->getSource(), " of ", "");
+    R << " passed to ";
+    if (CalleeName.empty())
+      R << "the call";
+    else
+      R << "'" << ore::NV("Callee", CalleeName) << "'";
+    R << " removed (Bytes="
+      << ore::NV("Bytes", cast<ConstantInt>(MDep->getLength())->getZExtValue())
+      << ", Arg=" << ore::NV("ArgNo", ArgNo + 1) << ")";
+    appendInlinedFrom(R, &CB);
+    R << ore::setExtraArgs();
+    appendInlinedLoc(R, &CB);
+    return R;
+  });
 }
 
 /// Given \p Plan, the call that writes the source of a copy and what moving the
@@ -2611,6 +2664,7 @@ bool MemCpyOptPass::processMemCpy(MemCpyInst *M, BasicBlock::iterator &BBI) {
                                [C]() -> CallInst * { return C; }};
           CallSlot = performCallSlotOptzn(*Slot, BAA);
           if (CallSlot == CallSlotResult::Applicable) {
+            passedCallSlot(*Slot);
             LLVM_DEBUG(dbgs() << "Performed call slot optimization:\n"
                               << "    call: " << *C << "\n"
                               << "    memcpy: " << *M << "\n");
@@ -2841,6 +2895,7 @@ bool MemCpyOptPass::processImmutArgument(CallBase &CB, unsigned ArgNo) {
                     << "  " << CB << "\n");
 
   // Otherwise we're good!  Update the immut argument.
+  passedImmutArgument(CB, ArgNo, MDep);
   combineAAMetadata(&CB, MDep);
   CB.setArgOperand(ArgNo, MDep->getSource());
   ++NumMemCpyInstr;
@@ -2915,7 +2970,7 @@ static bool isDeclaredCallee(const CallBase &CB) {
 /// \returns false, so a transform that gives up can return this call.
 bool MemCpyOptPass::remarkImmutArgumentKept(CallBase &CB, unsigned ArgNo,
                                             ImmutArgResult Result) {
-  if (!ORE || Result == ImmutArgResult::NotApplicable)
+  if (!ReportMissed || Result == ImmutArgResult::NotApplicable)
     return false;
   unsigned Levers = 0;
   MemCpyInst *MDep;
@@ -2940,7 +2995,7 @@ bool MemCpyOptPass::remarkImmutArgumentKept(CallBase &CB, unsigned ArgNo,
   const char *Attr = NeedsNoCapture ? "captures(none)" : "noalias";
   const char *ExtraKey = NeedsNoCapture ? "NoCapture" : "NoAlias";
   ORE->emit([&] {
-    OptimizationRemarkMissed R = makeMissedRemark("ArgumentCopyKept", &CB);
+    auto R = makeRemark<OptimizationRemarkMissed>("ArgumentCopyKept", &CB);
     R << "copy";
     appendVariable(R, &CB, *DT, "Source", MDep->getSource(), " of ", "");
     R << " passed to ";
@@ -3160,6 +3215,7 @@ bool MemCpyOptPass::runImpl(Function &F, TargetLibraryInfo *TLI_,
   EarliestEscapeAnalysis EEA_(*DT);
   EEA = &EEA_;
 
+  ORE = ORE_;
   while (true) {
     if (!iterateOnFunction(F))
       break;
@@ -3169,10 +3225,10 @@ bool MemCpyOptPass::runImpl(Function &F, TargetLibraryInfo *TLI_,
   // The last iteration made no change, so one more reports each missed
   // transform once, after every attempt at it has failed.
   if (ORE_) {
-    ORE = ORE_;
+    ReportMissed = true;
     [[maybe_unused]] bool Changed = iterateOnFunction(F);
     assert(!Changed && "Reporting remarks must not change the function");
-    ORE = nullptr;
+    ReportMissed = false;
   }
 
   if (VerifyMemorySSA)

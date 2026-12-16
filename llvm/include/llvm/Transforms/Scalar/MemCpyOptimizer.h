@@ -56,6 +56,7 @@ class MemCpyOptPass : public OptionalPassInfoMixin<MemCpyOptPass> {
   MemorySSAUpdater *MSSAU = nullptr;
   EarliestEscapeAnalysis *EEA = nullptr;
   OptimizationRemarkEmitter *ORE = nullptr;
+  bool ReportMissed = false;
 
 public:
   MemCpyOptPass() = default;
@@ -114,6 +115,8 @@ private:
   static bool isCallSlotLever(CallSlotResult Result);
   static bool lacksCallSlotLever(CallSlotResult Lever, unsigned Assumed,
                                  bool Missing);
+  void passedCallSlot(const CallSlotQuery &Slot);
+  void passedImmutArgument(CallBase &CB, unsigned ArgNo, MemCpyInst *MDep);
   bool remarkCallSlotKept(const std::optional<CallSlotQuery> &Slot,
                           BatchAAResults &BAA, CallSlotResult Result);
   void rewriteCallSlot(const CallSlotPlan &Plan, Instruction *cpyLoad,
