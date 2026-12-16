@@ -116,6 +116,7 @@ private:
   static bool lacksCallSlotLever(CallSlotResult Lever, unsigned Assumed,
                                  bool Missing);
   void passedCallSlot(const CallSlotQuery &Slot);
+  bool destFactsClearCallSlot(const CallSlotQuery &Replay, BatchAAResults &BAA);
   void passedImmutArgument(CallBase &CB, unsigned ArgNo, MemCpyInst *MDep);
   bool remarkCallSlotKept(const std::optional<CallSlotQuery> &Slot,
                           BatchAAResults &BAA, CallSlotResult Result);

@@ -864,7 +864,10 @@ static StringRef getCalleeName(const CallBase &CB) {
 /// source and \c Store writes the destination, and \c GetC returns the call
 /// that writes the source. A check that a \c CallSlotResult in \c
 /// AssumedLevers names passes, as if a fact about the callee or the
-/// destination held. The call is rewritten only if \c Apply is set.
+/// destination held. The destination checks also pass if \c
+/// AssumeDestWritable or \c AssumeDestDeadOnUnwind says the destination holds
+/// the attribute that states it, \c writable or \c dead_on_unwind. The call is
+/// rewritten only if \c Apply is set.
 struct MemCpyOptPass::CallSlotQuery {
   Instruction *Load;
   Instruction *Store;
@@ -874,6 +877,8 @@ struct MemCpyOptPass::CallSlotQuery {
   Align DestAlign;
   std::function<CallInst *()> GetC;
   unsigned AssumedLevers = 0;
+  bool AssumeDestWritable = false;
+  bool AssumeDestDeadOnUnwind = false;
   bool Apply = true;
 };
 
@@ -1194,8 +1199,9 @@ MemCpyOptPass::performCallSlotOptzn(const CallSlotQuery &Query,
   // Check that storing to the first srcSize bytes of dest will not cause a
   // trap or data race.
   bool ExplicitlyDereferenceableOnly;
-  if (!isWritableObject(getUnderlyingObject(cpyDest),
-                        ExplicitlyDereferenceableOnly) ||
+  if (!(Query.AssumeDestWritable ||
+        isWritableObject(getUnderlyingObject(cpyDest),
+                         ExplicitlyDereferenceableOnly)) ||
       !isDereferenceablePointer(cpyDest, APInt(64, cpySize),
                                 SimplifyQuery(DL, DT, AC, C))) {
     // If the call is guaranteed to return normally (willreturn + nounwind),
@@ -1227,9 +1233,10 @@ MemCpyOptPass::performCallSlotOptzn(const CallSlotQuery &Query,
   //     guaranteed to be executed if C is. As it is a non-atomic access, it
   //     renders accesses from other threads undefined.
   //     TODO: This is currently not checked.
-  if (lacksCallSlotLever(CallSlotResult::DestVisibleOnUnwind,
-                         Query.AssumedLevers,
-                         mayBeVisibleThroughUnwinding(cpyDest, C, cpyStore))) {
+  if (lacksCallSlotLever(
+          CallSlotResult::DestVisibleOnUnwind, Query.AssumedLevers,
+          !Query.AssumeDestDeadOnUnwind &&
+              mayBeVisibleThroughUnwinding(cpyDest, C, cpyStore))) {
     LLVM_DEBUG(dbgs() << "Call Slot: Dest may be visible through unwinding\n");
     return CallSlotResult::DestVisibleOnUnwind;
   }
@@ -1383,6 +1390,9 @@ struct CallSlotAdvice {
   SmallVector<StringRef, 3> DestAttrs;
   SmallVector<std::pair<unsigned, bool>, 2> CapturingArgs;
   bool FunctionNoUnwind = false;
+  /// The destination is a parameter, and attributes on it would do what the
+  /// callee's would: the frontend can state them, and they come first.
+  bool DestFirst = false;
   uint64_t DestAlign = 0;
 };
 
@@ -1457,32 +1467,45 @@ static SourceLever chooseLever(SourceLang Lang, bool CalleeIsDeclared,
 }
 
 /// Given \p C, whether the instructions between it and the copy always
-/// transfer execution and whether the destination is an argument, adds to
-/// \p Advice what makes the destination writable where the copy is.
+/// transfer execution, whether attributes on the destination make it writable
+/// where the copy is, and whether those come first, adds to \p Advice what
+/// makes the destination writable where the copy is.
 ///
 /// \returns false if no attribute does.
 static bool adviseWritable(const CallInst &C, bool OthersTransfer,
-                           bool DestIsArgument, CallSlotAdvice &Advice) {
+                           bool DestFixes, bool DestFirst,
+                           CallSlotAdvice &Advice) {
+  if (DestFixes && (DestFirst || !OthersTransfer)) {
+    Advice.DestAttrs.append({"writable", "noalias", "dereferenceable"});
+    Advice.DestFirst = DestFirst;
+  }
   if (OthersTransfer) {
     if (!C.hasFnAttr(Attribute::NoUnwind))
       Advice.CalleeAttrs.push_back("nounwind");
     if (!C.hasFnAttr(Attribute::WillReturn))
       Advice.CalleeAttrs.push_back("willreturn");
-    return true;
   }
-  if (!DestIsArgument)
-    return false;
-  Advice.DestAttrs.append({"writable", "noalias", "dereferenceable"});
-  return true;
+  return OthersTransfer || DestFixes;
 }
 
-/// Given \p C and whether none of the instructions between it and the copy
-/// may throw, adds to \p Advice what keeps an unwind from exposing the
-/// destination.
+/// Given \p C, whether none of the instructions between it and the copy may
+/// throw, whether the copy is also kept by the destination not being
+/// writable, and whether an attribute on the destination, which comes first,
+/// keeps an unwind from exposing it, adds to \p Advice what does.
 static void adviseUnwind(const CallInst &C, bool OthersNoThrow,
+                         bool AlsoNotWritable, bool DestFirst,
                          CallSlotAdvice &Advice) {
-  Advice.FunctionNoUnwind = true;
-  if (OthersNoThrow && !C.hasFnAttr(Attribute::NoUnwind) &&
+  // With the destination's attributes first, name only what clears every
+  // check by itself: a function or a callee that cannot throw does not make
+  // a destination writable.
+  bool Partial = DestFirst && AlsoNotWritable;
+  Advice.FunctionNoUnwind = !Partial;
+  if (DestFirst) {
+    Advice.DestAttrs.push_back("dead_on_unwind");
+    Advice.DestFirst = true;
+  }
+  if (OthersNoThrow && (!Partial || !Advice.CalleeAttrs.empty()) &&
+      !C.hasFnAttr(Attribute::NoUnwind) &&
       !is_contained(Advice.CalleeAttrs, "nounwind"))
     Advice.CalleeAttrs.insert(Advice.CalleeAttrs.begin(), "nounwind");
 }
@@ -1537,6 +1560,8 @@ static void appendFactArgs(OptimizationRemarkMissed &R, uint64_t Bytes,
     R << ore::NV("DestWritable", Bytes);
   if (is_contained(Advice.DestAttrs, "noalias"))
     R << ore::NV("DestNoAlias", true);
+  if (is_contained(Advice.DestAttrs, "dead_on_unwind"))
+    R << ore::NV("DestDeadOnUnwind", true);
   if (Advice.DestAlign)
     R << ore::NV("DestAlign", Advice.DestAlign);
 }
@@ -1580,11 +1605,13 @@ static void appendUnmarkedFact(OptimizationRemarkMissed &R,
 
 /// Given \p R, a remark about a copy of a result of \p C that stays, appends
 /// the one lever that \p Lever says the programmer of \p Lang has, to be
-/// ended by what \p AppendCallee appends where it names the callee.
+/// ended by what \p AppendCallee and \p AppendDest append where they name the
+/// callee and the destination.
 static void appendResultLever(OptimizationRemarkMissed &R, SourceLever Lever,
                               SourceLang Lang, const CallSlotAdvice &Advice,
                               bool CalleeIsDeclared,
-                              function_ref<void()> AppendCallee) {
+                              function_ref<void()> AppendCallee,
+                              function_ref<void()> AppendDest) {
   switch (Lever) {
   case SourceLever::NoExcept:
     R << "; mark ";
@@ -1602,6 +1629,13 @@ static void appendResultLever(OptimizationRemarkMissed &R, SourceLever Lever,
     return;
   default:
     break;
+  }
+  // The Swift compiler can mark a parameter that is the destination.
+  if (Advice.DestFirst) {
+    R << "; frontend could mark ";
+    AppendDest();
+    R << " " << leadingDestAttrs(Advice);
+    return;
   }
   // A callee that the module only declares has nothing the frontend could
   // have marked: its behavior is in another module, so say that, not that the
@@ -1641,13 +1675,17 @@ static void appendResultReason(OptimizationRemarkMissed &R,
   if (!Advice.CapturingArgs.empty())
     Callee.push_back("capture its result");
   StringRef Sep = ": ";
+  // The lever for a parameter that the Swift compiler can mark is the
+  // destination's, so the reason is too.
+  if (Advice.DestFirst)
+    Callee.clear();
   if (!Callee.empty()) {
     R << Sep;
     AppendCallee();
     R << " may " << joinOr(Callee);
     Sep = "; ";
   }
-  if (Advice.FunctionNoUnwind &&
+  if (Advice.FunctionNoUnwind && !Advice.DestFirst &&
       !is_contained(Advice.CalleeAttrs, "nounwind")) {
     R << Sep << "this function may throw";
     Sep = "; ";
@@ -1692,6 +1730,13 @@ static void emitResultCopyKept(OptimizationRemarkEmitter &ORE,
       else
         R << "'" << ore::NV("Callee", CalleeName) << "'";
     };
+    auto AppendDest = [&] {
+      std::optional<SourceVariable> Var = findSourceVariable(Dest, Store, DT);
+      if (Var && !Var->Name.empty())
+        R << "'" << ore::NV("Dest", Var->Name) << "'";
+      else
+        R << "it";
+    };
     R << "copy of ";
     AppendCallee();
     R << " result";
@@ -1700,12 +1745,35 @@ static void emitResultCopyKept(OptimizationRemarkEmitter &ORE,
     appendResultReason(R, Advice, AppendCallee);
     R << " (Bytes=" << ore::NV("Bytes", Bytes) << ")";
     appendResultLever(R, Lever, Lang, Advice, Callee && Callee->isDeclaration(),
-                      AppendCallee);
+                      AppendCallee, AppendDest);
     appendInlinedFrom(R, Store);
     appendFactArgs(R, Bytes, Advice);
     appendInlinedLoc(R, Store);
     return R;
   });
+}
+
+/// Given \p Replay, a copy that stays because of facts that a callee or the
+/// destination would state, \returns true if the destination is a parameter of
+/// a Swift function, whose frontend can mark it, and attributes on it would
+/// pass the checks that the destination must pass: that it is writable where
+/// the copy is and that an unwind does not expose it.
+bool MemCpyOptPass::destFactsClearCallSlot(const CallSlotQuery &Replay,
+                                           BatchAAResults &BAA) {
+  constexpr unsigned Writable =
+      1u << static_cast<unsigned>(CallSlotResult::DestNotDereferenceable);
+  constexpr unsigned Unwind =
+      1u << static_cast<unsigned>(CallSlotResult::DestVisibleOnUnwind);
+  if (!(Replay.AssumedLevers & (Writable | Unwind)) ||
+      !isa<Argument>(Replay.Dest->stripPointerCasts()) ||
+      getSourceLang(*Replay.Store->getFunction()) != SourceLang::Swift)
+    return false;
+  // Each attribute is assumed only where its check failed.
+  CallSlotQuery Dest = Replay;
+  Dest.AssumedLevers &= ~(Writable | Unwind);
+  Dest.AssumeDestWritable = Replay.AssumedLevers & Writable;
+  Dest.AssumeDestDeadOnUnwind = Replay.AssumedLevers & Unwind;
+  return performCallSlotOptzn(Dest, BAA) == CallSlotResult::Applicable;
 }
 
 /// Given \p Slot, a copy that performCallSlotOptzn did not remove, and
@@ -1743,13 +1811,22 @@ bool MemCpyOptPass::remarkCallSlotKept(const std::optional<CallSlotQuery> &Slot,
     return Replay.AssumedLevers & (1u << static_cast<unsigned>(Lever));
   };
 
+  // A Swift parameter is the frontend's to mark, so attributes on it are
+  // named too, and first, if the checks accept them.
+  bool IsSwift =
+      getSourceLang(*Replay.Store->getFunction()) == SourceLang::Swift;
+  bool DestFirst = destFactsClearCallSlot(Replay, BAA);
+  bool DestFixes = IsSwift ? DestFirst : DestIsArgument;
+
   // A check that only a fact no attribute states can change gets no remark.
   CallSlotAdvice Advice;
   if (Wants(CallSlotResult::DestNotDereferenceable) &&
-      !adviseWritable(*C, OthersTransfer, DestIsArgument, Advice))
+      !adviseWritable(*C, OthersTransfer, DestFixes, DestFirst, Advice))
     return false;
   if (Wants(CallSlotResult::DestVisibleOnUnwind))
-    adviseUnwind(*C, OthersNoThrow, Advice);
+    adviseUnwind(*C, OthersNoThrow,
+                 Wants(CallSlotResult::DestNotDereferenceable), DestFirst,
+                 Advice);
   if (Wants(CallSlotResult::CallMayAccessDest) &&
       !adviseAccess(*C, DestIsArgument, Advice))
     return false;

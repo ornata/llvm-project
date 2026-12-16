@@ -17,6 +17,12 @@ target datalayout = "e-i64:64-f80:128-n8:16:32:64-S128"
 ; REMARK: remark: callslot.c:112:8: copy of 'keep' result not removed: 'keep' may capture its result (Bytes=64); 'keep' is only declared here
 ; REMARK: remark: callslot.c:902:8: copy of 'slow_defined' result not removed: 'slow_defined' may not return (Bytes=64); frontend did not mark it willreturn
 ; REMARK: remark: callslot.c:122:8: copy of 'may_throw' result not removed: 'may_throw' may throw (Bytes=64); 'may_throw' is only declared here
+; REMARK: remark: callslot.c:142:8: copy of 'bare' result into '*out' not removed: the destination may not be writable or be read on unwind (Bytes=64); frontend could mark 'out' writable dead_on_unwind
+; REMARK: remark: callslot.c:152:8: copy of 'bare' result into '*out' not removed: the destination may be read on unwind (Bytes=64); frontend could mark 'out' dead_on_unwind
+; REMARK: remark: callslot.c:162:8: copy of 'bare' result not removed: 'bare' may throw or not return (Bytes=64); 'bare' is only declared here
+; REMARK: remark: callslot.c:172:8: copy of 'bare' result not removed: the destination may not be writable or be read on unwind (Bytes=64); frontend could mark it writable dead_on_unwind
+; REMARK: remark: callslot.c:178:8: copy of 'bare' result not removed: 'bare' may throw or not return (Bytes=64); 'bare' is only declared here
+
 
 ; YAML-LABEL: Name: ResultCopyKept
 ; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 12, Column: 8 }
@@ -62,9 +68,39 @@ target datalayout = "e-i64:64-f80:128-n8:16:32:64-S128"
 ; YAML-LABEL: Name: ResultCopyKept
 ; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 122, Column: 8 }
 ; YAML-NEXT:  Function: other_unwind
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 142, Column: 8 }
+; YAML-NEXT:  Function: swift_inout
+; YAML:       - Dest: out
+; YAML:       - NoUnwind: 'true'
+; YAML:       - WillReturn: 'true'
+; YAML:       - DestWritable: '64'
+; YAML:       - DestDeadOnUnwind: 'true'
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 152, Column: 8 }
+; YAML-NEXT:  Function: swift_inout_writable_only
+; YAML:       - NoUnwind: 'true'
+; YAML:       - DestDeadOnUnwind: 'true'
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 162, Column: 8 }
+; YAML-NEXT:  Function: swift_loaded_dest
+; YAML-NOT:   DestWritable
+; YAML:       - NoUnwind: 'true'
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 172, Column: 8 }
+; YAML-NEXT:  Function: swift_inout_between
+; YAML:       - DestWritable: '64'
+; YAML:       - DestDeadOnUnwind: 'true'
+; YAML-NOT:   NoUnwind
+; YAML-LABEL: Name: ResultCopyKept
+; YAML-NEXT:  DebugLoc: { File: callslot.c, Line: 178, Column: 8 }
+; YAML-NEXT:  Function: swift_inout_freed
+; YAML-NOT:   DestWritable
+; YAML:       - NoUnwind: 'true'
 
 declare void @may_throw(ptr nocapture writable sret([8 x i64]) align 8, i32) willreturn memory(argmem: readwrite)
 declare void @no_throw(ptr nocapture writable sret([8 x i64]) align 8, i32) nounwind willreturn memory(argmem: readwrite)
+declare void @bare(ptr nocapture writable sret([8 x i64]) align 8, i32) memory(argmem: readwrite)
 declare void @slow(ptr nocapture writable sret([8 x i64]) align 8, i32) nounwind memory(argmem: readwrite)
 declare void @keep(ptr writable sret([8 x i64]) align 8, i32) nounwind willreturn memory(argmem: readwrite)
 declare void @touchy(ptr nocapture writable sret([8 x i64]) align 8, i32) nounwind willreturn
@@ -226,10 +262,10 @@ define void @rust_align(ptr noalias nocapture writable dereferenceable(64) %out,
 ; names the function.
 ; IR-LABEL: @inlined(
 ; IR:         call void @llvm.memcpy
-define void @inlined(ptr noalias nocapture writable dereferenceable(64) align 8 %out, i32 %x) !dbg !140 {
+define void @inlined(ptr noalias nocapture writable dereferenceable(64) align 8 %out, i32 %x) !dbg !190 {
   %tmp = alloca [8 x i64], align 8
-  call void @may_throw(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !144
-  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !145
+  call void @may_throw(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !194
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !195
   ret void
 }
 
@@ -267,6 +303,92 @@ define void @other_unwind(ptr noalias nocapture writable dereferenceable(64) ali
   %tmp = alloca [8 x i64], align 8
   call void @may_throw(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !121
   call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !122
+  ret void
+}
+
+; The destination is a parameter, so either facts about the callee or about
+; the parameter let the call write it. The frontend can mark the parameter.
+; IR-LABEL: @swift_inout(
+; IR:         call void @llvm.memcpy
+define void @swift_inout(ptr noalias nocapture dereferenceable(64) align 8 %out, i32 %x) !dbg !140 {
+    #dbg_value(ptr %out, !141, !DIExpression(), !142)
+  %tmp = alloca [8 x i64], align 8
+  call void @bare(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !143
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !144
+  ret void
+}
+
+; The parameter is writable and not read if the callee throws: the copy goes.
+; IR-LABEL: @swift_inout_dest_raised(
+; IR-NOT:     llvm.memcpy
+define void @swift_inout_dest_raised(ptr noalias nocapture writable dead_on_unwind dereferenceable(64) align 8 %out, i32 %x) !dbg !145 {
+  %tmp = alloca [8 x i64], align 8
+  call void @bare(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !146
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !147
+  ret void
+}
+
+; One step short: writable alone does not hide the destination from an unwind.
+; IR-LABEL: @swift_inout_writable_only(
+; IR:         call void @llvm.memcpy
+define void @swift_inout_writable_only(ptr noalias nocapture writable dereferenceable(64) align 8 %out, i32 %x) !dbg !150 {
+    #dbg_value(ptr %out, !151, !DIExpression(), !152)
+  %tmp = alloca [8 x i64], align 8
+  call void @bare(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !153
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !154
+  ret void
+}
+
+; The callee cannot throw and always returns: the copy goes.
+; IR-LABEL: @swift_inout_callee_raised(
+; IR-NOT:     llvm.memcpy
+define void @swift_inout_callee_raised(ptr noalias nocapture dereferenceable(64) align 8 %out, i32 %x) !dbg !155 {
+  %tmp = alloca [8 x i64], align 8
+  call void @no_throw(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !156
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !157
+  ret void
+}
+
+; The destination is not a parameter: only the callee can change this.
+; IR-LABEL: @swift_loaded_dest(
+; IR:         call void @llvm.memcpy
+define void @swift_loaded_dest(ptr %pp, i32 %x) !dbg !160 {
+  %out = load ptr, ptr %pp, align 8
+  %tmp = alloca [8 x i64], align 8
+  call void @bare(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !161
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !162
+  ret void
+}
+
+; Another call may throw and not return: only the parameter's attributes help.
+; IR-LABEL: @swift_inout_between(
+; IR:         call void @llvm.memcpy
+define void @swift_inout_between(ptr noalias nocapture dereferenceable(64) align 8 %out, i32 %x) !dbg !170 {
+  %tmp = alloca [8 x i64], align 8
+  call void @bare(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !171
+  call void @other()
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !172
+  ret void
+}
+
+; IR-LABEL: @swift_inout_between_raised(
+; IR-NOT:     llvm.memcpy
+define void @swift_inout_between_raised(ptr noalias nocapture writable dead_on_unwind dereferenceable(64) align 8 %out, i32 %x) !dbg !173 {
+  %tmp = alloca [8 x i64], align 8
+  call void @bare(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !174
+  call void @other()
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !175
+  ret void
+}
+
+; Another call may free the parameter first: only the callee can change this.
+; IR-LABEL: @swift_inout_freed(
+; IR:         call void @llvm.memcpy
+define void @swift_inout_freed(ptr noalias nocapture dereferenceable(64) align 8 %out, i32 %x) !dbg !176 {
+  %tmp = alloca [8 x i64], align 8
+  call void @other()
+  call void @bare(ptr sret([8 x i64]) align 8 %tmp, i32 %x), !dbg !177
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 %tmp, i64 64, i1 false), !dbg !178
   ret void
 }
 
@@ -352,13 +474,41 @@ define void @silent_libfunc(ptr noalias nocapture writable dereferenceable(8) al
 !121 = !DILocation(line: 121, column: 3, scope: !120)
 !122 = !DILocation(line: 122, column: 8, scope: !120)
 !130 = distinct !DISubprogram(name: "silent_libfunc", scope: !1, file: !1, line: 130, type: !5, spFlags: DISPFlagDefinition, unit: !0)
+!140 = distinct !DISubprogram(name: "swift_inout", scope: !1, file: !1, line: 140, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!141 = !DILocalVariable(name: "out", arg: 1, scope: !140, file: !1, line: 140, type: !8)
+!142 = !DILocation(line: 140, column: 1, scope: !140)
+!143 = !DILocation(line: 141, column: 3, scope: !140)
+!144 = !DILocation(line: 142, column: 8, scope: !140)
+!145 = distinct !DISubprogram(name: "swift_inout_dest_raised", scope: !1, file: !1, line: 145, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!146 = !DILocation(line: 146, column: 3, scope: !145)
+!147 = !DILocation(line: 147, column: 8, scope: !145)
+!150 = distinct !DISubprogram(name: "swift_inout_writable_only", scope: !1, file: !1, line: 150, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!151 = !DILocalVariable(name: "out", arg: 1, scope: !150, file: !1, line: 150, type: !8)
+!152 = !DILocation(line: 150, column: 1, scope: !150)
+!153 = !DILocation(line: 151, column: 3, scope: !150)
+!154 = !DILocation(line: 152, column: 8, scope: !150)
+!155 = distinct !DISubprogram(name: "swift_inout_callee_raised", scope: !1, file: !1, line: 155, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!156 = !DILocation(line: 156, column: 3, scope: !155)
+!157 = !DILocation(line: 157, column: 8, scope: !155)
+!160 = distinct !DISubprogram(name: "swift_loaded_dest", scope: !1, file: !1, line: 160, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!161 = !DILocation(line: 161, column: 3, scope: !160)
+!162 = !DILocation(line: 162, column: 8, scope: !160)
+!170 = distinct !DISubprogram(name: "swift_inout_between", scope: !1, file: !1, line: 170, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!171 = !DILocation(line: 171, column: 3, scope: !170)
+!172 = !DILocation(line: 172, column: 8, scope: !170)
+!173 = distinct !DISubprogram(name: "swift_inout_between_raised", scope: !1, file: !1, line: 173, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!174 = !DILocation(line: 174, column: 3, scope: !173)
+!175 = !DILocation(line: 175, column: 8, scope: !173)
+!176 = distinct !DISubprogram(name: "swift_inout_freed", scope: !1, file: !1, line: 176, type: !5, spFlags: DISPFlagDefinition, unit: !202)
+!177 = !DILocation(line: 177, column: 3, scope: !176)
+!178 = !DILocation(line: 178, column: 8, scope: !176)
 !131 = !DILocation(line: 131, column: 3, scope: !130)
 !132 = !DILocation(line: 132, column: 8, scope: !130)
+!190 = distinct !DISubprogram(name: "caller", scope: !1, file: !1, line: 140, type: !5, spFlags: DISPFlagDefinition, unit: !0)
+!191 = distinct !DISubprogram(name: "helper<int>", scope: !1, file: !1, line: 10, type: !5, spFlags: DISPFlagDefinition, unit: !0)
+!193 = !DILocation(line: 141, column: 5, scope: !190)
+!194 = !DILocation(line: 11, column: 3, scope: !191, inlinedAt: !193)
+!195 = !DILocation(line: 12, column: 8, scope: !191, inlinedAt: !193)
 !900 = distinct !DISubprogram(name: "swift_defined_callee", scope: !1, file: !1, line: 900, type: !5, spFlags: DISPFlagDefinition, unit: !202)
 !901 = !DILocation(line: 901, column: 3, scope: !900)
 !902 = !DILocation(line: 902, column: 8, scope: !900)
-!140 = distinct !DISubprogram(name: "caller", scope: !1, file: !1, line: 140, type: !5, spFlags: DISPFlagDefinition, unit: !0)
-!141 = distinct !DISubprogram(name: "helper<int>", scope: !1, file: !1, line: 10, type: !5, spFlags: DISPFlagDefinition, unit: !0)
-!143 = !DILocation(line: 141, column: 5, scope: !140)
-!144 = !DILocation(line: 11, column: 3, scope: !141, inlinedAt: !143)
-!145 = !DILocation(line: 12, column: 8, scope: !141, inlinedAt: !143)
