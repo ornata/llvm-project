@@ -127,11 +127,16 @@ private:
   bool processByValArgument(CallBase &CB, unsigned ArgNo);
   bool processImmutArgument(CallBase &CB, unsigned ArgNo);
   ImmutArgResult checkImmutArgument(CallBase &CB, unsigned ArgNo,
-                                    MemCpyInst *&MDep);
+                                    MemCpyInst *&MDep,
+                                    unsigned AssumedLevers = 0);
   bool checkImmutArgumentCopy(CallBase &CB, Value *ImmutArg, AllocaInst *AI,
                               const std::optional<TypeSize> &AllocaSize,
                               MemCpyInst *MDep, MemoryUseOrDef *CallAccess,
                               BatchAAResults &BAA);
+  static bool lacksImmutArgLever(ImmutArgResult Lever, unsigned Assumed,
+                                 bool Missing);
+  bool remarkImmutArgumentKept(CallBase &CB, unsigned ArgNo,
+                               ImmutArgResult Result);
   Instruction *tryMergingIntoMemset(Instruction *I, Value *StartPtr,
                                     Value *ByteOrPattern);
   bool moveUp(StoreInst *SI, Instruction *P, const LoadInst *LI);

@@ -2629,8 +2629,9 @@ bool MemCpyOptPass::processByValArgument(CallBase &CB, unsigned ArgNo) {
 /// Mod.)
 bool MemCpyOptPass::processImmutArgument(CallBase &CB, unsigned ArgNo) {
   MemCpyInst *MDep;
-  if (checkImmutArgument(CB, ArgNo, MDep) != ImmutArgResult::Applicable)
-    return false;
+  ImmutArgResult Result = checkImmutArgument(CB, ArgNo, MDep);
+  if (Result != ImmutArgResult::Applicable)
+    return remarkImmutArgumentKept(CB, ArgNo, Result);
 
   LLVM_DEBUG(dbgs() << "MemCpyOptPass: Forwarding memcpy to Immut src:\n"
                     << "  " << *MDep << "\n"
@@ -2643,13 +2644,83 @@ bool MemCpyOptPass::processImmutArgument(CallBase &CB, unsigned ArgNo) {
   return true;
 }
 
+bool MemCpyOptPass::lacksImmutArgLever(ImmutArgResult Lever, unsigned Assumed,
+                                       bool Missing) {
+  return Missing && !(Assumed & (1u << static_cast<unsigned>(Lever)));
+}
+
+/// Given \p R, a remark about a call, ends it with \p CalleeName in quotes, or
+/// "the call" if the callee has no name.
+static void appendCalleeName(DiagnosticInfoOptimizationBase &R,
+                             StringRef CalleeName) {
+  if (CalleeName.empty())
+    R << "the call";
+  else
+    R << "'" << ore::NV("Callee", CalleeName) << "'";
+}
+
+/// Given \p R, an ArgumentCopyKept remark, adds as extra arguments the
+/// attributes that would let the copy go.
+static void appendNeededAttrs(DiagnosticInfoOptimizationBase &R,
+                              bool NeedsNoCapture, bool NeedsNoAlias) {
+  if (NeedsNoCapture)
+    R << ore::NV("NoCapture", true);
+  if (NeedsNoAlias)
+    R << ore::NV("NoAlias", true);
+}
+
+/// Given \p CB, a call that checkImmutArgument did not forward a copy into at
+/// argument \p ArgNo, and \p Result, the first check that failed, emits a
+/// missed remark naming the attributes of that argument that would let it, if
+/// they are all that stops it.
+///
+/// \returns false, so a transform that gives up can return this call.
+bool MemCpyOptPass::remarkImmutArgumentKept(CallBase &CB, unsigned ArgNo,
+                                            ImmutArgResult Result) {
+  if (!ORE || Result == ImmutArgResult::NotApplicable)
+    return false;
+  unsigned Levers = 0;
+  MemCpyInst *MDep;
+  while (Result != ImmutArgResult::Applicable &&
+         Result != ImmutArgResult::NotApplicable) {
+    Levers |= 1u << static_cast<unsigned>(Result);
+    Result = checkImmutArgument(CB, ArgNo, MDep, Levers);
+  }
+  if (Result != ImmutArgResult::Applicable || isCompilerGenerated(&CB))
+    return false;
+
+  bool NeedsNoCapture =
+      Levers & (1u << static_cast<unsigned>(ImmutArgResult::ArgCaptured));
+  bool NeedsNoAlias =
+      Levers & (1u << static_cast<unsigned>(ImmutArgResult::ArgMayBeModified));
+  StringRef CalleeName = getCalleeName(CB);
+  ORE->emit([&] {
+    OptimizationRemarkMissed R = makeMissedRemark("ArgumentCopyKept", &CB);
+    R << "copy";
+    appendVariable(R, &CB, *DT, "Source", MDep->getSource(), " of ", "");
+    R << " passed to ";
+    appendCalleeName(R, CalleeName);
+    R << " not removed (Bytes="
+      << ore::NV("Bytes", cast<ConstantInt>(MDep->getLength())->getZExtValue())
+      << ", Arg=" << ore::NV("ArgNo", ArgNo + 1)
+      << "); argument not known to be "
+      << (NeedsNoCapture ? "captures(none)" : "noalias");
+    appendInlinedFrom(R, &CB);
+    R << ore::setExtraArgs();
+    appendInlinedLoc(R, &CB);
+    appendNeededAttrs(R, NeedsNoCapture, NeedsNoAlias);
+    return R;
+  });
+  return false;
+}
+
 /// Given the call \p CB and one of its pointer arguments \p ArgNo, \returns
 /// Applicable if the argument is an alloca that the memcpy \p MDep fills, and
 /// the call can read the source of \p MDep instead, or the first check that
 /// failed.
 MemCpyOptPass::ImmutArgResult
 MemCpyOptPass::checkImmutArgument(CallBase &CB, unsigned ArgNo,
-                                  MemCpyInst *&MDep) {
+                                  MemCpyInst *&MDep, unsigned AssumedLevers) {
   if (CB.isInAllocaArgument(ArgNo))
     return ImmutArgResult::NotApplicable;
 
@@ -2657,15 +2728,18 @@ MemCpyOptPass::checkImmutArgument(CallBase &CB, unsigned ArgNo,
   Value *ImmutArg = CB.getArgOperand(ArgNo);
 
   // 1. Ensure passed argument is immutable during call.
-  if (!CB.doesNotCapture(ArgNo))
+  if (lacksImmutArgLever(ImmutArgResult::ArgCaptured, AssumedLevers,
+                         !CB.doesNotCapture(ArgNo)))
     return ImmutArgResult::ArgCaptured;
 
   // We know that the argument is readonly at this point, but the function
   // might still modify the same memory through a different pointer. Exclude
   // this either via noalias, or alias analysis.
-  if (!CB.paramHasAttr(ArgNo, Attribute::NoAlias) &&
-      isModSet(
-          BAA.getModRefInfo(&CB, MemoryLocation::getBeforeOrAfter(ImmutArg))))
+  if (lacksImmutArgLever(
+          ImmutArgResult::ArgMayBeModified, AssumedLevers,
+          !CB.paramHasAttr(ArgNo, Attribute::NoAlias) &&
+              isModSet(BAA.getModRefInfo(
+                  &CB, MemoryLocation::getBeforeOrAfter(ImmutArg)))))
     return ImmutArgResult::ArgMayBeModified;
 
   const DataLayout &DL = CB.getDataLayout();
