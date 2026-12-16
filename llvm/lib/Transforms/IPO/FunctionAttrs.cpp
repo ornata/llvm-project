@@ -2427,6 +2427,36 @@ static void remarkCallMayThrow(OptimizationRemarkEmitter &ORE,
   });
 }
 
+/// \returns true if some call in the module calls \p F directly and does not
+/// use the result.
+static bool hasCallWithUnusedResult(const Function &F) {
+  return any_of(F.users(), [&F](const User *U) {
+    const auto *CI = dyn_cast<CallInst>(U);
+    return CI && CI->getCalledOperand() == &F && CI->use_empty();
+  });
+}
+
+/// Given \p F, a function that is not marked as always returning, emits a
+/// missed remark if \p F is C code that does not throw and reads memory without
+/// writing it,
+/// returns a value, has a loop, and is called without using its result, which
+/// declaring it `pure` would let the compiler assume ends.
+static void remarkLoopMayNotEnd(OptimizationRemarkEmitter &ORE,
+                                const Function &F) {
+  if (getSourceLang(F) != SourceLang::C ||
+      getWillReturnStatus(F) != WillReturnStatus::HasLoop ||
+      !F.onlyReadsMemory() || F.doesNotAccessMemory() || !F.doesNotThrow() ||
+      F.getReturnType()->isVoidTy() || !hasCallWithUnusedResult(F))
+    return;
+  ORE.emit([&] {
+    OptimizationRemarkMissed R(DEBUG_TYPE, "WillReturnLoopNotInferred", &F);
+    R << "'" << ore::NV("Function", shortName(getSourceName(F)))
+      << "' not marked willreturn: loop or recursion may not end; mark it "
+         "__attribute__((pure))";
+    return R;
+  });
+}
+
 /// Given \p SCCNodes, an SCC that has been through every inference, emits a
 /// missed remark for each attribute that its only function lacks because of
 /// one thing a programmer can change.
@@ -2442,6 +2472,8 @@ static void remarkMissedAttrs(const IPOOptions &Opts,
   if (const DISubprogram *SP = F.getSubprogram())
     if (SP->isArtificial())
       return;
+  if (!F.willReturn())
+    remarkLoopMayNotEnd(*ORE, F);
   if (Opts.nounwind_inference && !F.doesNotThrow() &&
       getSourceLang(F) == SourceLang::CPlusPlus &&
       hasDirectCaller(F, /*OnlyInvokes=*/true))
