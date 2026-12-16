@@ -15,8 +15,8 @@
 ; YAML-LABEL: Name: CheckNotRemoved
 ; YAML-NEXT:  DebugLoc: { File: window.c, Line: 32, Column: 5 }
 ; YAML-NEXT:  Function: related
-; YAML:       - Condition: {{.}}i < n{{.}}
-; YAML:       - Known: {{.}}i < m{{.}}
+; YAML:       - Condition: {{.*}}i < n{{.*}}
+; YAML:       - Known: {{.*}}i < m{{.*}}
 ; YAML:       - Check: icmp
 ; YAML-NEXT:    DebugLoc: { File: window.c, Line: 32, Column: 5 }
 ; YAML-NEXT:  - CheckIR: {{.}}ult %i, %n{{.}}

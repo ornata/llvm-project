@@ -16,9 +16,9 @@
 ; YAML-LABEL: Name: CondsRemoved
 ; YAML-NEXT:  DebugLoc: { File: window.c, Line: 6, Column: 3 }
 ; YAML-NEXT:  Function: window
-; YAML:       - Condition: {{.}}lo <= count{{.}}
-; YAML:       - Because: {{.}}hi <= count{{.}}
-; YAML:       - Because: {{.}}lo <= hi{{.}}
+; YAML:       - Condition: {{.*}}lo <= count{{.*}}
+; YAML:       - Because: {{.*}}hi <= count{{.*}}
+; YAML:       - Because: {{.*}}lo <= hi{{.*}}
 ; YAML:       - Check: icmp
 ; YAML-NEXT:    DebugLoc: { File: window.c, Line: 6, Column: 3 }
 ; YAML-NEXT:  - CheckIR: {{.}}ule %lo, %count{{.}}

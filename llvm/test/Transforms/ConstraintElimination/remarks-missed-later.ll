@@ -11,13 +11,15 @@
 ; REMARK: remark: window.swift:6:15: run-time check 'count >= lo' not removed: later check 'count >= hi' would cover it (inlined from '_checkIndex'); precondition(count >= hi) first would remove it
 ; REMARK: remark: window.swift:6:15: run-time check 'count >= hi' not removed: only 'count >= lo' and 'hi >= lo' are known (inlined from '_checkIndex')
 ; REMARK: remark: window.c:82:3: run-time check 'lo <= count' not removed: only 'lo <= hi' is known
+; REMARK: remark: window.swift:22:15: run-time check on 'lo' not removed: later check on 'hi' would cover it (inlined from '_checkIndex'); a precondition first would remove it
+; REMARK: remark: window.swift:22:15: run-time check on 'hi' not removed: only 'lo' is at most the value read from 'xs' and 'hi >= lo' are known (inlined from '_checkIndex')
 
 ; YAML-LABEL: Name: CheckNotRemoved
 ; YAML-NEXT:  DebugLoc: { File: window.c, Line: 5, Column: 3 }
 ; YAML-NEXT:  Function: window
-; YAML:       - Condition: {{.}}lo <= count{{.}}
-; YAML:       - Later: {{.}}hi <= count{{.}}
-; YAML:       - Known: {{.}}lo <= hi{{.}}
+; YAML:       - Condition: {{.*}}lo <= count{{.*}}
+; YAML:       - Later: {{.*}}hi <= count{{.*}}
+; YAML:       - Known: {{.*}}lo <= hi{{.*}}
 ; YAML:       - Check: icmp
 ; YAML-NEXT:    DebugLoc: { File: window.c, Line: 5, Column: 3 }
 ; YAML-NEXT:  - CheckIR: {{.}}ule %lo, %count{{.}}
@@ -32,11 +34,21 @@
 ; YAML-LABEL: Name: CheckNotRemoved
 ; YAML-NEXT:  DebugLoc: { File: window.swift, Line: 6, Column: 15 }
 ; YAML-NEXT:  Function: swift_window
+; YAML:       - Later: {{.*}}count >= hi{{.*}}
 ; YAML:       - Inlined: _checkIndex
 ; YAML:       - Check: icmp
 ; YAML-NEXT:    DebugLoc: { File: window.swift, Line: 0, Column: 0 }
 ; YAML-NEXT:  - CheckIR: {{.}}uge %count, %lo{{.}}
 ; YAML:       - Failure: call llvm.trap
+; YAML-LABEL: Name: CheckNotRemoved
+; YAML-NEXT:  DebugLoc: { File: window.swift, Line: 6, Column: 15 }
+; YAML-LABEL: Name: CheckNotRemoved
+; YAML-NEXT:  DebugLoc: { File: window.c, Line: 82, Column: 3 }
+; YAML-LABEL: Name: CheckNotRemoved
+; YAML-NEXT:  DebugLoc: { File: window.swift, Line: 22, Column: 15 }
+; YAML-NEXT:  Function: swift_window_load
+; YAML:       - Condition: {{.*}}lo{{.*}} is at most the value read from {{.*}}xs{{.*}}
+; YAML:       - Later: {{.*}}hi{{.*}} is at most the value read from {{.*}}xs{{.*}}
 
 declare void @__assert_rtn(ptr, ptr, i32, ptr) cold noreturn
 declare void @panic_bounds_check(i64, i64) cold noreturn
@@ -198,6 +210,41 @@ exit:
   ret void
 }
 
+; Swift: the count is read from the array xs and has no name of its own.
+define void @swift_window_load(ptr %xs, i64 %lo, i64 %hi) !dbg !140 {
+entry:
+    #dbg_value(ptr %xs, !141, !DIExpression(), !144)
+    #dbg_value(i64 %lo, !142, !DIExpression(), !144)
+    #dbg_value(i64 %hi, !143, !DIExpression(), !144)
+  %ordered = icmp ult i64 %hi, %lo, !dbg !145
+  br i1 %ordered, label %trap, label %check.lo, !dbg !145
+
+check.lo:
+  %count.addr = getelementptr inbounds i8, ptr %xs, i64 16
+  %count = load i64, ptr %count.addr, !dbg !147
+  %lo.bad = icmp ult i64 %count, %lo, !dbg !147
+  br i1 %lo.bad, label %trap1, label %check.hi, !dbg !147
+
+check.hi:
+  %hi.bad = icmp ult i64 %count, %hi, !dbg !149
+  br i1 %hi.bad, label %trap2, label %body, !dbg !149
+
+body:
+  ret void
+
+trap:
+  call void @llvm.trap()
+  unreachable
+
+trap1:
+  call void @llvm.trap()
+  unreachable
+
+trap2:
+  call void @llvm.trap()
+  unreachable
+}
+
 !llvm.dbg.cu = !{!0, !2, !4}
 !llvm.module.flags = !{!9}
 
@@ -293,3 +340,14 @@ exit:
 !123 = !DILocation(line: 10, column: 1, scope: !120)
 !124 = !DILocation(line: 11, column: 8, scope: !120)
 !125 = !DILocation(line: 12, column: 16, scope: !120)
+
+!140 = distinct !DISubprogram(name: "windowSumLoad", scope: !5, file: !5, line: 20, type: !6, scopeLine: 20, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !4)
+!141 = !DILocalVariable(name: "xs", arg: 1, scope: !140, file: !5, line: 20, type: !7)
+!142 = !DILocalVariable(name: "lo", arg: 2, scope: !140, file: !5, line: 20, type: !7)
+!143 = !DILocalVariable(name: "hi", arg: 3, scope: !140, file: !5, line: 20, type: !7)
+!144 = !DILocation(line: 20, column: 1, scope: !140)
+!145 = !DILocation(line: 22, column: 15, scope: !140)
+!146 = distinct !DILocation(line: 22, column: 15, scope: !140)
+!147 = !DILocation(line: 0, scope: !55, inlinedAt: !146)
+!148 = distinct !DILocation(line: 22, column: 15, scope: !140)
+!149 = !DILocation(line: 0, scope: !55, inlinedAt: !148)

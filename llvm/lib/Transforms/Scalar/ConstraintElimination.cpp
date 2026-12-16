@@ -2597,6 +2597,75 @@ static std::string getConditionText(CmpInst::Predicate Pred, Value *A, Value *B,
   return (LHS + " " + getPredicateText(Pred) + " " + RHS).str();
 }
 
+/// \returns "the value read from 'p'" for \p V, a load from a constant offset
+/// of a pointer named 'p' at \p At, as getVariableName says, or an empty
+/// string.
+static std::string describeValue(Value *V, const Instruction *At,
+                                 const DominatorTree &DT) {
+  auto *Load = dyn_cast<LoadInst>(V);
+  if (!Load)
+    return std::string();
+  Value *Base = Load->getPointerOperand()->stripInBoundsConstantOffsets();
+  StringRef Name = getVariableName(Base, At, DT);
+  return Name.empty() ? std::string()
+                      : ("the value read from '" + Name + "'").str();
+}
+
+/// \returns `\p A \p Pred \p B` as getConditionText writes it, in quotes, or
+/// else in words, with an operand that has no name described as describeValue
+/// does, the named operand first. \returns an empty string if neither works.
+static std::string formatCondition(CmpInst::Predicate Pred, Value *A, Value *B,
+                                   const Instruction *At,
+                                   const DominatorTree &DT) {
+  std::string Code = getConditionText(Pred, A, B, At, DT);
+  if (!Code.empty())
+    return "'" + Code + "'";
+  if (!A->getType()->isIntegerTy())
+    return std::string();
+  bool Signed = CmpInst::isSigned(Pred);
+  std::string LHS = getOperandText(A, Signed, At, DT);
+  std::string RHS = getOperandText(B, Signed, At, DT);
+  if (LHS.empty() == RHS.empty())
+    return std::string();
+  if (LHS.empty()) {
+    std::swap(A, B);
+    std::swap(LHS, RHS);
+    Pred = CmpInst::getSwappedPredicate(Pred);
+  }
+  RHS = describeValue(B, At, DT);
+  if (RHS.empty())
+    return std::string();
+  StringRef Relation = "is not";
+  if (Pred == CmpInst::ICMP_EQ)
+    Relation = "equals";
+  else if (ICmpInst::isLT(Pred))
+    Relation = "is less than";
+  else if (ICmpInst::isLE(Pred))
+    Relation = "is at most";
+  else if (ICmpInst::isGT(Pred))
+    Relation = "is more than";
+  else if (ICmpInst::isGE(Pred))
+    Relation = "is at least";
+  return ("'" + LHS + "' " + Relation + " " + RHS).str();
+}
+
+/// \returns the quoted name of the named operand of `\p A \p Pred \p B` if
+/// formatCondition writes it in words, as a short subject for the condition,
+/// or an empty string.
+static std::string getWordsSubject(CmpInst::Predicate Pred, Value *A, Value *B,
+                                   const Instruction *At,
+                                   const DominatorTree &DT) {
+  if (!getConditionText(Pred, A, B, At, DT).empty() ||
+      !A->getType()->isIntegerTy())
+    return std::string();
+  bool Signed = CmpInst::isSigned(Pred);
+  std::string LHS = getOperandText(A, Signed, At, DT);
+  std::string RHS = getOperandText(B, Signed, At, DT);
+  if (LHS.empty() == RHS.empty())
+    return std::string();
+  return "'" + (LHS.empty() ? RHS : LHS) + "'";
+}
+
 static std::string getConditionIR(CmpInst::Predicate Pred, Value *A, Value *B) {
   std::string S;
   raw_string_ostream OS(S);
@@ -2894,7 +2963,7 @@ static void appendFacts(DiagnosticInfoOptimizationBase &R,
     R << (Idx == 0                ? ""
           : FactTexts.size() == 2 ? " and "
                                   : ", ")
-      << "'" << ore::NV(Key, Text) << "'";
+      << ore::NV(Key, Text);
   if (FactTexts.size() > MaxPrintedFacts)
     R << " and more";
 }
@@ -2905,12 +2974,29 @@ static void appendKnownLater(OptimizationRemarkMissed &R,
                              const MissedCheckReason &Reason,
                              const Instruction *At,
                              const CheckRemarkState &RS) {
-  std::string LaterText = getConditionText(Reason.Later.Pred, Reason.Later.Op0,
-                                           Reason.Later.Op1, At, RS.DT);
+  std::string LaterText = formatCondition(Reason.Later.Pred, Reason.Later.Op0,
+                                          Reason.Later.Op1, At, RS.DT);
+  std::string Subject =
+      LaterText.empty() ? std::string()
+                        : getWordsSubject(Reason.Later.Pred, Reason.Later.Op0,
+                                          Reason.Later.Op1, At, RS.DT);
   if (LaterText.empty())
     R << "a later check would cover it";
+  else if (!Subject.empty())
+    R << "later check on " << Subject << " would cover it";
   else
-    R << "later check '" << ore::NV("Later", LaterText) << "' would cover it";
+    R << "later check " << ore::NV("Later", LaterText) << " would cover it";
+}
+
+/// Given \p R, appends the later check that \p Reason names in full, if
+/// appendKnownLater named it only by its subject.
+static void appendLaterCondition(OptimizationRemarkMissed &R,
+                                 const MissedCheckReason &Reason,
+                                 const Instruction *At,
+                                 const CheckRemarkState &RS) {
+  const ConditionTy &L = Reason.Later;
+  if (!getWordsSubject(L.Pred, L.Op0, L.Op1, At, RS.DT).empty())
+    R << ore::NV("Later", formatCondition(L.Pred, L.Op0, L.Op1, At, RS.DT));
 }
 
 /// Given \p R, appends what the source can do about the later check that
@@ -2920,19 +3006,23 @@ static void appendKnownLaterLever(OptimizationRemarkMissed &R,
                                   const MissedCheckReason &Reason,
                                   const Instruction *At,
                                   const CheckRemarkState &RS) {
-  std::string LaterText = getConditionText(Reason.Later.Pred, Reason.Later.Op0,
-                                           Reason.Later.Op1, At, RS.DT);
+  std::string LaterText = formatCondition(Reason.Later.Pred, Reason.Later.Op0,
+                                          Reason.Later.Op1, At, RS.DT);
   if (!getInlinedFrom(Reason.LaterAt) ||
       (RS.Lang != SourceLang::Rust && RS.Lang != SourceLang::Swift)) {
-    R << "; test " << (LaterText.empty() ? "it" : "'" + LaterText + "'")
-      << " first";
+    R << "; test " << (LaterText.empty() ? "it" : LaterText) << " first";
     return;
   }
   // The later check is in library code; the source can state the fact first.
   if (LaterText.empty())
     return;
-  R << "; " << (RS.Lang == SourceLang::Swift ? "precondition(" : "assert!(")
-    << LaterText << ") first would remove it";
+  bool IsSwift = RS.Lang == SourceLang::Swift;
+  std::string Code = getConditionText(Reason.Later.Pred, Reason.Later.Op0,
+                                      Reason.Later.Op1, At, RS.DT);
+  std::string Check = (IsSwift ? "precondition(" : "assert!(") + Code + ")";
+  R << "; "
+    << (Code.empty() ? (IsSwift ? "a precondition" : "an assert!") : Check)
+    << " first would remove it";
 }
 
 /// Given \p R, appends where the later check that \p Reason names is, if that
@@ -2989,15 +3079,15 @@ static void appendMayWrap(OptimizationRemarkMissed &R,
       << "')";
 }
 
-/// \returns what to test first to remove \p C: its condition \p CheckText in
-/// quotes, or else, if exactly one of its operands is named, that operand
-/// "against its bound", as in a bounds check of an index, or else "its
-/// condition".
+/// \returns what to test first to remove \p C: its condition \p CheckText, as
+/// formatCondition writes it, or else, if exactly one of its operands is
+/// named, that operand "against its bound", as in a bounds check of an index,
+/// or else "its condition".
 static std::string getCheckSubject(const KeptCheck &C, StringRef CheckText,
                                    const Instruction *At,
                                    const DominatorTree &DT) {
   if (!CheckText.empty())
-    return "'" + CheckText.str() + "'";
+    return CheckText.str();
   bool Signed = CmpInst::isSigned(C.Pred);
   std::string LHS = getOperandText(C.A, Signed, At, DT);
   std::string RHS = getOperandText(C.B, Signed, At, DT);
@@ -3059,14 +3149,17 @@ static void appendReason(OptimizationRemarkMissed &R,
 
 /// Given \p R, a CheckNotRemoved remark about the check \p C at \p At,
 /// appends the arguments that are not in its text.
-static void appendCheckExtraArgs(OptimizationRemarkMissed &R,
-                                 const KeptCheck &C, Instruction *Cmp,
-                                 const Instruction *At,
-                                 const MissedCheckReason &Reason,
-                                 ArrayRef<ConditionTy> Facts,
-                                 ArrayRef<std::string> FactTexts,
-                                 const CheckRemarkState &RS) {
+static void appendCheckExtraArgs(
+    OptimizationRemarkMissed &R, const KeptCheck &C, Instruction *Cmp,
+    const Instruction *At, const MissedCheckReason &Reason,
+    ArrayRef<ConditionTy> Facts, ArrayRef<std::string> FactTexts,
+    StringRef CheckText, StringRef CheckSubject, const CheckRemarkState &RS) {
   R << DiagnosticInfoOptimizationBase::setExtraArgs();
+  // The conditions the line named only by their subject.
+  if (!CheckSubject.empty())
+    R << ore::NV("Condition", CheckText);
+  if (Reason.Kind == MissedCheckReason::KnownLater)
+    appendLaterCondition(R, Reason, At, RS);
   // The facts the line did not print.
   size_t Printed =
       Reason.Kind == MissedCheckReason::NotImplied ? MaxPrintedFacts : 0;
@@ -3094,9 +3187,14 @@ buildCheckRemark(const KeptCheck &C, Instruction *Cmp, const Instruction *At,
                  ArrayRef<std::string> FactTexts, const CheckRemarkState &RS) {
   auto R = makeRemark<OptimizationRemarkMissed>("CheckNotRemoved", At);
   R << "run-time check";
-  std::string CheckText = getConditionText(C.Pred, C.A, C.B, At, RS.DT);
-  if (!CheckText.empty())
-    R << " '" << ore::NV("Condition", CheckText) << "'";
+  std::string CheckText = formatCondition(C.Pred, C.A, C.B, At, RS.DT);
+  std::string CheckSubject = CheckText.empty()
+                                 ? std::string()
+                                 : getWordsSubject(C.Pred, C.A, C.B, At, RS.DT);
+  if (!CheckSubject.empty())
+    R << " on " << CheckSubject;
+  else if (!CheckText.empty())
+    R << " " << ore::NV("Condition", CheckText);
   R << " not removed: ";
   appendReason(R, Reason, FactTexts, At, RS);
   appendInlinedFrom(R, At);
@@ -3104,7 +3202,8 @@ buildCheckRemark(const KeptCheck &C, Instruction *Cmp, const Instruction *At,
     appendMayWrapLever(R, Reason, getCheckSubject(C, CheckText, At, RS.DT), RS);
   if (Reason.Kind == MissedCheckReason::KnownLater)
     appendKnownLaterLever(R, Reason, At, RS);
-  appendCheckExtraArgs(R, C, Cmp, At, Reason, Facts, FactTexts, RS);
+  appendCheckExtraArgs(R, C, Cmp, At, Reason, Facts, FactTexts, CheckText,
+                       CheckSubject, RS);
   return R;
 }
 
@@ -3155,7 +3254,7 @@ static bool remarkCheckNotRemoved(CheckRemarkState *RS,
       getKnownFacts(C, RS->DFSInStack, Info, 3, Reason.Related);
   SmallVector<std::string, 4> FactTexts;
   for (const ConditionTy &F : Facts) {
-    std::string Text = getConditionText(F.Pred, F.Op0, F.Op1, At, RS->DT);
+    std::string Text = formatCondition(F.Pred, F.Op0, F.Op1, At, RS->DT);
     if (!Text.empty())
       FactTexts.push_back(Text);
   }
@@ -3207,9 +3306,9 @@ static OptimizationRemark buildRemovedRemark(const KeptCheck &C,
                                              const DominatorTree &DT) {
   auto R = makeRemark<OptimizationRemark>("CondsRemoved", Cmp);
   R << (IsCheck ? "run-time check" : "comparison");
-  std::string Text = getConditionText(C.Pred, C.A, C.B, Cmp, DT);
+  std::string Text = formatCondition(C.Pred, C.A, C.B, Cmp, DT);
   if (!Text.empty())
-    R << " '" << ore::NV("Condition", Text) << "'";
+    R << " " << ore::NV("Condition", Text);
   R << " removed: ";
   if (FactTexts.size() == 1 && FactTexts.front() == Text) {
     R << "an earlier test shows it";
@@ -3255,7 +3354,7 @@ static void remarkCondRemoved(CheckRemarkState *RS, const FactOrCheck &Entry,
       getImplyingFacts(C, RS->DFSInStack, Info, *Cmp->getFunction());
   SmallVector<std::string, 4> FactTexts;
   for (const ConditionTy &F : Facts) {
-    std::string Text = getConditionText(F.Pred, F.Op0, F.Op1, Cmp, RS->DT);
+    std::string Text = formatCondition(F.Pred, F.Op0, F.Op1, Cmp, RS->DT);
     if (Text.empty()) {
       FactTexts.clear();
       break;
