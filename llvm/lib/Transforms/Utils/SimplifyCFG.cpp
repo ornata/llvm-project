@@ -3586,6 +3586,10 @@ bool SimplifyCFGOpt::speculativelyExecuteBB(CondBrInst *BI,
   for (Instruction *I : SpeculatedPseudoProbes)
     I->eraseFromParent();
 
+  emitRemark(Options.ORE, [&] {
+    return OptimizationRemark(DEBUG_TYPE, "Speculated", BI)
+           << "block speculated into its predecessor";
+  });
   ++NumSpeculations;
   return true;
 }
@@ -4110,6 +4114,7 @@ static void remarkRejectedMergePoint(
 static bool foldTwoEntryPHINode(PHINode *PN, const TargetTransformInfo &TTI,
                                 AssumptionCache *AC, const DataLayout &DL,
                                 bool SpeculateUnpredictables,
+                                OptimizationRemarkEmitter *ORE,
                                 OptimizationRemarkEmitter *MissedORE) {
   // Ok, this is a two entry PHI node.  Check to see if this is a simple "if
   // statement", which has a very simple dominance structure.  Basically, we
@@ -4293,6 +4298,10 @@ static bool foldTwoEntryPHINode(PHINode *PN, const TargetTransformInfo &TTI,
   // avoid other simplifycfg's kicking in on the diamond.
   Builder.CreateBr(BB);
 
+  emitRemark(ORE, [&] {
+    return OptimizationRemark(DEBUG_TYPE, "FoldedTwoEntryPHI", DomBI)
+           << "if folded into selects";
+  });
   DomBI->eraseFromParent();
 
   return true;
@@ -7759,6 +7768,34 @@ static bool remarkLookupTablesDisabled(OptimizationRemarkEmitter *ORE,
   });
 }
 
+/// Given \p ORE and the switch \p SI, which simplifySwitchLookup is replacing,
+/// emits a passed remark naming what replaces it: a lookup table of
+/// \p TableSize entries if \p AnyLookupTables, else a bitmap if \p AnyBitMaps,
+/// else arithmetic on the condition or a constant.
+static void remarkSwitchReplaced(OptimizationRemarkEmitter *ORE, SwitchInst *SI,
+                                 uint64_t TableSize, bool AnyLookupTables,
+                                 bool AnyBitMaps) {
+  if (AnyLookupTables) {
+    emitRemark(ORE, [&] {
+      return OptimizationRemark(DEBUG_TYPE, "SwitchToLookupTable", SI)
+             << "switch turned into a lookup table (TableSize="
+             << ore::NV("TableSize", TableSize) << ")";
+    });
+    return;
+  }
+  if (AnyBitMaps) {
+    emitRemark(ORE, [&] {
+      return OptimizationRemark(DEBUG_TYPE, "SwitchToBitMap", SI)
+             << "switch turned into a bitmap";
+    });
+    return;
+  }
+  emitRemark(ORE, [&] {
+    return OptimizationRemark(DEBUG_TYPE, "SwitchToArithmetic", SI)
+           << "switch turned into arithmetic or a constant";
+  });
+}
+
 /// Given \p ORE, the emitter for missed-fold remarks, and
 /// \p ConvertSwitchToLookupTable, \returns the emitter for
 /// simplifySwitchLookup's missed remarks: null in the runs that may not build
@@ -7776,6 +7813,7 @@ static bool simplifySwitchLookup(SwitchInst *SI, IRBuilder<> &Builder,
                                  const DataLayout &DL,
                                  const TargetTransformInfo &TTI,
                                  bool ConvertSwitchToLookupTable,
+                                 OptimizationRemarkEmitter *ORE,
                                  OptimizationRemarkEmitter *MissedORE) {
   assert(SI->getNumCases() > 1 && "Degenerate switch?");
 
@@ -8093,6 +8131,7 @@ static bool simplifySwitchLookup(SwitchInst *SI, IRBuilder<> &Builder,
   uint64_t ToLookupWeight = 0;
   uint64_t ToDefaultWeight = 0;
 
+  remarkSwitchReplaced(ORE, SI, TableSize, AnyLookupTables, AnyBitMaps);
   // Remove the switch.
   for (unsigned I = 0, E = SI->getNumSuccessors(); I < E; ++I) {
     BasicBlock *Succ = SI->getSuccessor(I);
@@ -8807,6 +8846,7 @@ bool SimplifyCFGOpt::simplifySwitch(SwitchInst *SI, IRBuilder<> &Builder) {
   if (Options.ConvertSwitchToArithmetic || Options.ConvertSwitchToLookupTable)
     if (simplifySwitchLookup(
             SI, Builder, DL, TTI, Options.ConvertSwitchToLookupTable,
+            Options.ORE,
             switchTableRemarkEmitter(missedFoldEmitter(Options),
                                      Options.ConvertSwitchToLookupTable)))
       return requestResimplify();
@@ -9513,7 +9553,7 @@ bool SimplifyCFGOpt::simplifyOnce(BasicBlock *BB) {
     if (auto *PN = dyn_cast<PHINode>(BB->begin()))
       if (PN->getNumIncomingValues() == 2)
         if (foldTwoEntryPHINode(PN, TTI, Options.AC, DL,
-                                Options.SpeculateUnpredictables,
+                                Options.SpeculateUnpredictables, Options.ORE,
                                 missedFoldEmitter(Options)))
           return true;
   }
