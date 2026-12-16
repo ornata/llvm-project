@@ -43,9 +43,11 @@
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/Loads.h"
+#include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/PtrUseVisitor.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/ConstantFolder.h"
@@ -176,6 +178,9 @@ class SROA {
   const bool PreserveCFG;
   const bool AggregateToVector;
 
+  /// Where to report what keeps an alloca from being promoted, or null.
+  OptimizationRemarkEmitter *const ORE;
+
   /// Worklist of alloca instructions to simplify.
   ///
   /// Each alloca in the function is added to this. Each new alloca formed gets
@@ -271,10 +276,10 @@ class SROA {
 
 public:
   SROA(LLVMContext *C, DomTreeUpdater *DTU, AssumptionCache *AC,
-       SROAOptions Options)
+       SROAOptions Options, OptimizationRemarkEmitter *ORE = nullptr)
       : C(C), DTU(DTU), AC(AC),
         PreserveCFG(Options.CFG == SROAOptions::PreserveCFG),
-        AggregateToVector(Options.AggregateToVector) {}
+        AggregateToVector(Options.AggregateToVector), ORE(ORE) {}
 
   /// Main run method used by both the SROAPass and by the legacy pass.
   std::pair<bool /*Changed*/, bool /*CFGChanged*/> runSROA(Function &F);
@@ -5854,6 +5859,300 @@ selectPartitionType(Partition &P, const DataLayout &DL, AllocaInst &AI,
   return {ArrayTy, false, nullptr};
 }
 
+/// \returns a remark of type \p RemarkT named \p Name about the variable
+/// declared by \p DVR in the function of \p BB. If the declaration comes from
+/// inlined code, the remark is reported at the outermost call site in that
+/// function.
+template <typename RemarkT>
+static RemarkT makeRemark(StringRef Name, const DbgVariableRecord &DVR,
+                          const BasicBlock *BB) {
+  const DILocation *Loc = DVR.getDebugLoc().get();
+  if (!Loc || !Loc->getInlinedAt())
+    return RemarkT(DEBUG_TYPE, Name, DiagnosticLocation(DVR.getDebugLoc()), BB);
+  const DILocation *CallSite = Loc->getInlinedAt();
+  while (const DILocation *Outer = CallSite->getInlinedAt())
+    CallSite = Outer;
+  return RemarkT(DEBUG_TYPE, Name, DiagnosticLocation(DebugLoc(CallSite)), BB);
+}
+
+/// \returns \p Name without the template arguments that a C++ or Rust
+/// function's name ends in, which can be longer than a line is wide.
+static StringRef dropTemplateArgs(StringRef Name) {
+  size_t Pos = Name.find('<');
+  if (Pos == StringRef::npos || Name.take_front(Pos).ends_with("operator"))
+    return Name;
+  return Name.take_front(Pos);
+}
+
+/// Given \p R, a remark about the variable declared by \p DVR made by
+/// makeRemark, ends its line with the name of the function that the outermost
+/// call site inlined, if the declaration comes from inlined code.
+static void appendInlinedFrom(DiagnosticInfoOptimizationBase &R,
+                              const DbgVariableRecord &DVR) {
+  const DILocation *Loc = DVR.getDebugLoc().get();
+  if (!Loc || !Loc->getInlinedAt())
+    return;
+  // Each inlinedAt is the call site of the function the location before it is
+  // in; the last one is in the function being compiled.
+  const DILocation *Inlined = Loc;
+  while (Inlined->getInlinedAt()->getInlinedAt())
+    Inlined = Inlined->getInlinedAt();
+  R << " (inlined from '"
+    << ore::NV("Inlined", dropTemplateArgs(
+                              Inlined->getScope()->getSubprogram()->getName()))
+    << "')";
+}
+
+/// Given \p R, a remark about the variable declared by \p DVR after
+/// ore::setExtraArgs(), adds where the declaration is in the function that its
+/// outermost call site inlined, if it is.
+static void appendInlinedLoc(DiagnosticInfoOptimizationBase &R,
+                             const DbgVariableRecord &DVR) {
+  const DILocation *Loc = DVR.getDebugLoc().get();
+  if (Loc && Loc->getInlinedAt())
+    R << ore::NV("InlinedLoc", DVR.getDebugLoc());
+}
+
+/// Given \p ORE and \p Build, a callable returning a remark, emits that remark
+/// if \p ORE is set and the remark is enabled.
+template <typename RemarkBuilder>
+static void emitRemark(OptimizationRemarkEmitter *ORE, RemarkBuilder Build) {
+  if (ORE)
+    ORE->emit(Build);
+}
+
+/// \returns the record that says that \p AI holds a source variable: a
+/// declaration, or a value record that says the variable is what \p AI points
+/// to, at a known line, or null if debug info names none.
+static const DbgVariableRecord *getVariableDeclare(AllocaInst &AI) {
+  for (const DbgVariableRecord *DVR : findDVRDeclares(&AI))
+    if (DVR->getVariable() && DVR->getDebugLoc().getLine())
+      return DVR;
+  for (const DbgVariableRecord *DVR : findDVRValues(&AI))
+    if (DVR->getVariable() && DVR->getDebugLoc().getLine() &&
+        DVR->getNumVariableLocationOps() == 1 &&
+        DVR->getExpression()->getNumElements() == 1 &&
+        DVR->getExpression()->getElement(0) == dwarf::DW_OP_deref)
+      return DVR;
+  return nullptr;
+}
+
+/// \returns true if \p AI is both stored to and loaded from, directly or
+/// through pointers derived from it.
+static bool isStoredToAndLoadedFrom(const AllocaInst &AI) {
+  bool HasLoad = false, HasStore = false;
+  SmallVector<const Value *, 8> Worklist{&AI};
+  SmallPtrSet<const Value *, 8> Seen{&AI};
+  while (!Worklist.empty()) {
+    const Value *V = Worklist.pop_back_val();
+    for (const User *U : V->users()) {
+      if (isa<LoadInst>(U))
+        HasLoad = true;
+      else if (const auto *SI = dyn_cast<StoreInst>(U))
+        HasStore |= SI->getPointerOperand() == V;
+      else if (isa<GetElementPtrInst>(U) || isa<BitCastInst>(U) ||
+               isa<AddrSpaceCastInst>(U))
+        if (Seen.insert(U).second)
+          Worklist.push_back(U);
+    }
+  }
+  return HasLoad && HasStore;
+}
+
+/// \returns what a callee may do to a pointer argument that \p Captures says it
+/// may keep or \p Writes says it may write through.
+static StringRef describeCalleeUse(bool Captures, bool Writes) {
+  if (Captures && Writes)
+    return "keep the pointer or write through it";
+  return Captures ? "keep the pointer" : "write through it";
+}
+
+/// \returns \p T without typedefs and qualifiers.
+static const DIType *skipQualifiers(const DIType *T) {
+  while (const auto *D = dyn_cast_or_null<DIDerivedType>(T)) {
+    unsigned Tag = D->getTag();
+    if (Tag != dwarf::DW_TAG_typedef && Tag != dwarf::DW_TAG_const_type &&
+        Tag != dwarf::DW_TAG_volatile_type &&
+        Tag != dwarf::DW_TAG_restrict_type && Tag != dwarf::DW_TAG_atomic_type)
+      break;
+    T = D->getBaseType();
+  }
+  return T;
+}
+
+/// \returns true if \p T is a const type, possibly behind typedefs and
+/// qualifiers.
+static bool isConstType(const DIType *T) {
+  while (const auto *D = dyn_cast_or_null<DIDerivedType>(T)) {
+    unsigned Tag = D->getTag();
+    if (Tag == dwarf::DW_TAG_const_type)
+      return true;
+    if (Tag != dwarf::DW_TAG_typedef && Tag != dwarf::DW_TAG_volatile_type &&
+        Tag != dwarf::DW_TAG_restrict_type && Tag != dwarf::DW_TAG_atomic_type)
+      return false;
+    T = D->getBaseType();
+  }
+  return false;
+}
+
+/// \returns true if \p Callee's debug info says that parameter \p ArgNo is a
+/// pointer or reference to something that is not const, which a callee
+/// usually sets.
+static bool paramPointsToNonConst(const Function &Callee, unsigned ArgNo) {
+  const DISubprogram *SP = Callee.getSubprogram();
+  if (!SP || !SP->getType())
+    return false;
+  DITypeArray Types = SP->getType()->getTypeArray();
+  // Types[0] is the return type; a mismatch means a hidden parameter.
+  if (Types.size() != Callee.arg_size() + 1)
+    return false;
+  const auto *D =
+      dyn_cast_or_null<DIDerivedType>(skipQualifiers(Types[ArgNo + 1]));
+  if (!D || (D->getTag() != dwarf::DW_TAG_pointer_type &&
+             D->getTag() != dwarf::DW_TAG_reference_type &&
+             D->getTag() != dwarf::DW_TAG_rvalue_reference_type))
+    return false;
+  return !isConstType(D->getBaseType());
+}
+
+/// \returns the name of \p F that the programmer wrote: its source name
+/// from debug info, or its demangled symbol, without template arguments.
+/// \returns an empty string if that gives no readable name, such as for a
+/// mangled Swift symbol.
+static std::string getSourceName(const Function &F) {
+  if (const DISubprogram *SP = F.getSubprogram())
+    return dropTemplateArgs(SP->getName()).str();
+  std::string Name = demangle(F.getName());
+  if (Name == F.getName() && StringRef(Name).starts_with("$"))
+    return std::string();
+  return dropTemplateArgs(Name).str();
+}
+
+/// \returns what to pass instead of the address of a variable in the language
+/// of \p DVR.
+static StringRef getCopyLever(const DbgVariableRecord &DVR) {
+  const DICompileUnit *CU =
+      DVR.getVariable()->getScope()->getSubprogram()->getUnit();
+  DISourceLanguageName Lang = CU->getSourceLanguage();
+  bool Versioned = Lang.hasVersionedName();
+  uint16_t Name16 = Lang.getName();
+  if (Versioned ? Name16 == dwarf::DW_LNAME_Rust
+                : Name16 == dwarf::DW_LANG_Rust)
+    return "pass a reference to a copy";
+  if (Versioned ? Name16 == dwarf::DW_LNAME_Swift
+                : Name16 == dwarf::DW_LANG_Swift)
+    return "pass a copy";
+  return "pass the address of a copy";
+}
+
+/// \returns true if a variable of type \p T can be copied with `T tmp = x`: it
+/// is not an array and not a class with a non-trivial copy.
+static bool isCopiedByInitialization(const DIType *T) {
+  T = skipQualifiers(T);
+  if (!T)
+    return true;
+  if (T->getTag() == dwarf::DW_TAG_array_type)
+    return false;
+  const auto *C = dyn_cast<DICompositeType>(T);
+  return !C || !(C->getFlags() & DINode::FlagNonTrivial);
+}
+
+/// \returns the call that the blocker \p B is an argument of, if it calls a
+/// declared function that is not an intrinsic, and that argument is a fixed
+/// parameter, or null.
+static const CallBase *
+getCallToDeclaredFunction(const AllocaSlices::Blocker &B) {
+  auto *CB = dyn_cast<CallBase>(B.I);
+  if (!CB || B.IsReadOnly || B.U->getUser() != CB || !CB->isArgOperand(B.U))
+    return nullptr;
+  const Function *Callee = CB->getCalledFunction();
+  if (!Callee || !Callee->isDeclaration() || Callee->isIntrinsic() ||
+      CB->getArgOperandNo(B.U) >= Callee->getFunctionType()->getNumParams())
+    return nullptr;
+  return CB;
+}
+
+/// Appends the arguments of an AddressPassedToCall remark \p R that are not in
+/// its text: where \p CB calls, what it \p Captures and \p Writes, and the
+/// attributes that would also let SROA promote the variable of \p DVR, for
+/// frontends.
+static void appendCallExtraArgs(OptimizationRemarkMissed &R,
+                                const DbgVariableRecord &DVR,
+                                const CallBase *CB, bool Captures,
+                                bool Writes) {
+  R << ore::setExtraArgs();
+  appendInlinedLoc(R, DVR);
+  R << ore::NV("CallLoc", CB->getDebugLoc())
+    << ore::NV("CalleeMay", describeCalleeUse(Captures, Writes));
+  // The attributes that would also do it, for frontends: present as empty
+  // arguments so they appear in the YAML and not in the text.
+  if (Captures)
+    R << ore::NV("NeedsCapturesNone", "");
+  if (Writes)
+    R << ore::NV("NeedsReadonly", "");
+}
+
+/// Given \p ORE and the blocker \p B of the alloca \p AI, which holds the
+/// variable that \p DVR declares, emits a missed remark if \p B is a call to a
+/// declared function that SROA cannot look through, saying that passing a
+/// copy of the variable would let it use the values stored to it.
+///
+/// It stays silent unless \p AI is both stored to and loaded from, as it is
+/// then initialized before the call and read after it. It stays silent for a
+/// parameter that debug info says points to non-const memory, which the callee
+/// likely sets, for a variable that is an array or a class with a non-trivial
+/// copy, which `T tmp = x` does not copy, for a defined callee, whose
+/// attributes are inferred from its body, and for a variadic argument.
+static void remarkAddressPassedToCall(OptimizationRemarkEmitter *ORE,
+                                      AllocaInst &AI,
+                                      const DbgVariableRecord &DVR,
+                                      const AllocaSlices::Blocker &B) {
+  const CallBase *CB = getCallToDeclaredFunction(B);
+  if (!CB)
+    return;
+  const Function *Callee = CB->getCalledFunction();
+  unsigned ArgNo = CB->getArgOperandNo(B.U);
+  if (paramPointsToNonConst(*Callee, ArgNo) ||
+      !isCopiedByInitialization(DVR.getVariable()->getType()) ||
+      !isStoredToAndLoadedFrom(AI))
+    return;
+  bool Captures = capturesFullProvenance(CB->getCaptureInfo(ArgNo));
+  bool Writes = !CB->onlyReadsMemory(ArgNo);
+  emitRemark(ORE, [&] {
+    auto R = makeRemark<OptimizationRemarkMissed>("AddressPassedToCall", DVR,
+                                                  AI.getParent());
+    std::string CalleeName = getSourceName(*Callee);
+    R << "'" << ore::NV("Variable", DVR.getVariable()->getName())
+      << "' not promoted to a register: ";
+    if (CalleeName.empty())
+      R << "a call";
+    else
+      R << "'" << ore::NV("Callee", CalleeName) << "'";
+    R << " may "
+      << (Captures && Writes ? "keep or write through"
+          : Captures         ? "keep"
+                             : "write through")
+      << " its address (Arg=" << ore::NV("ArgNo", ArgNo + 1) << "); "
+      << getCopyLever(DVR);
+    appendInlinedFrom(R, DVR);
+    appendCallExtraArgs(R, DVR, CB, Captures, Writes);
+    return R;
+  });
+}
+
+/// Given \p ORE, the alloca \p AI and its slices \p AS built while tracking
+/// blockers, emits a missed remark naming the source variable \p AI holds and
+/// the one use that keeps SROA from using the values stored to it.
+static void remarkBlockers(OptimizationRemarkEmitter *ORE, AllocaInst &AI,
+                           const AllocaSlices &AS) {
+  if (!ORE || AS.getBlockers().size() != 1)
+    return;
+  const DbgVariableRecord *DVR = getVariableDeclare(AI);
+  if (!DVR)
+    return;
+  remarkAddressPassedToCall(ORE, AI, *DVR, AS.getBlockers().front());
+}
+
 /// Rewrite an alloca partition's users.
 ///
 /// This routine drives both of the rewriting goals of the SROA pass. It tries
@@ -6507,8 +6806,9 @@ SROA::runOnAlloca(AllocaInst &AI) {
   Changed |= AggRewriter.rewrite(AI);
 
   // Build the slices using a recursive instruction-visiting builder.
-  AllocaSlices AS(DL, AI);
+  AllocaSlices AS(DL, AI, /*TrackBlockers=*/ORE != nullptr);
   LLVM_DEBUG(AS.print(dbgs()));
+  remarkBlockers(ORE, AI, AS);
   if (AS.isEscaped())
     return {Changed, CFGChanged};
 
@@ -6703,9 +7003,13 @@ std::pair<bool /*Changed*/, bool /*CFGChanged*/> SROA::runSROA(Function &F) {
 PreservedAnalyses SROAPass::run(Function &F, FunctionAnalysisManager &AM) {
   DominatorTree &DT = AM.getResult<DominatorTreeAnalysis>(F);
   AssumptionCache &AC = AM.getResult<AssumptionAnalysis>(F);
+  OptimizationRemarkEmitter *ORE =
+      OptimizationRemarkEmitter::allowExtraAnalysis(F, DEBUG_TYPE)
+          ? &AM.getResult<OptimizationRemarkEmitterAnalysis>(F)
+          : nullptr;
   DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Lazy);
   auto [Changed, CFGChanged] =
-      SROA(&F.getContext(), &DTU, &AC, Options).runSROA(F);
+      SROA(&F.getContext(), &DTU, &AC, Options, ORE).runSROA(F);
   if (!Changed)
     return PreservedAnalyses::all();
   PreservedAnalyses PA;
