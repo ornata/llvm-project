@@ -1,6 +1,8 @@
 ; RUN: opt -passes=indvars -pass-remarks-missed=indvars -disable-output %s 2>&1 | FileCheck %s --check-prefix=REMARK --implicit-check-not=remark
 ; RUN: opt -passes=indvars -pass-remarks-output=%t.yaml -disable-output %s
 ; RUN: FileCheck %s --check-prefix=YAML --input-file=%t.yaml
+; RUN: FileCheck %s --check-prefix=YAML-PASSED --input-file=%t.yaml
+; RUN: opt -passes=indvars -pass-remarks=indvars -disable-output %s 2>&1 | FileCheck %s --check-prefix=PASSED --implicit-check-not=remark
 ; RUN: opt -passes=indvars -S %s | FileCheck %s --check-prefix=IR
 ; RUN: opt -passes=indvars -pass-remarks-missed=indvars -S %s 2>/dev/null | FileCheck %s --check-prefix=IR
 
@@ -27,6 +29,19 @@ target datalayout = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:
 ; YAML-NEXT:  Function: stride_unsigned
 ; YAML-NOT:   Var:
 ; YAML:       - Flag: nuw
+
+; i is widened in every function, and j where its increment has the flag.
+; PASSED: remark: t.c:2:3: loop counter widened from 32 to 64 bits, removing 1 conversion
+; PASSED-COUNT-6: remark: <unknown>:0:0: loop counter widened from 32 to 64 bits, removing 1 conversion
+
+; YAML-PASSED-LABEL: --- !Passed
+; YAML-PASSED-NEXT:  Pass: indvars
+; YAML-PASSED-NEXT:  Name: Widened
+; YAML-PASSED-NEXT:  DebugLoc: { File: t.c, Line: 2, Column: 3 }
+; YAML-PASSED-NEXT:  Function: stride_signed
+; YAML-PASSED:       - NarrowBits: '32'
+; YAML-PASSED:       - WideBits: '64'
+; YAML-PASSED:       - NumElimExt: '1'
 
 ; The loop of copyPredictorTo32 in llvm-test-suite's ALAC decoder:
 ;   for (i = 0, j = 0; i < n; i++, j += stride) out[j] = in[i];

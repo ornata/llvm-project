@@ -1219,6 +1219,7 @@ protected:
   void pushNarrowIVUsers(Instruction *NarrowDef, Instruction *WideDef);
 
   PHINode *remarkIVMayWrap();
+  void remarkWidened();
 
 private:
   SmallVector<NarrowIVDefUse, 8> NarrowIVUsers;
@@ -2155,6 +2156,27 @@ PHINode *WidenIV::remarkIVMayWrap() {
   return nullptr;
 }
 
+/// Emits a passed remark for the narrow induction variable, which createWideIV
+/// has widened, with the number of extensions that removed. Call it before
+/// the debug records move to the wide induction variable.
+void WidenIV::remarkWidened() {
+  if (!ORE)
+    return;
+  ORE->emit([&] {
+    OptimizationRemark R(DEBUG_TYPE, "Widened", L->getStartLoc(),
+                         L->getHeader());
+    streamLoopCounter(R, OrigPhi);
+    R << " widened from "
+      << ore::NV("NarrowBits", OrigPhi->getType()->getIntegerBitWidth())
+      << " to " << ore::NV("WideBits", WideType->getIntegerBitWidth())
+      << " bits";
+    if (NumElimExt)
+      R << ", removing " << ore::NV("NumElimExt", NumElimExt)
+        << (NumElimExt == 1 ? " conversion" : " conversions");
+    return R;
+  });
+}
+
 /// Process a single induction variable. First use the SCEVExpander to create a
 /// wide induction variable that evaluates to the same recurrence as the
 /// original narrow IV. Then use a worklist to forward traverse the narrow IV's
@@ -2282,6 +2304,7 @@ PHINode *WidenIV::createWideIV(SCEVExpander &Rewriter) {
       DeadInsts.emplace_back(DU.NarrowDef);
   }
 
+  remarkWidened();
   // Attach any debug information to the new PHI.
   replaceAllDbgUsesWith(*OrigPhi, *WidePhi, *WidePhi, *DT);
 
